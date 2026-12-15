@@ -1,0 +1,124 @@
+"""End-to-end loop test with a stub camera and a simulated signal.
+
+No model, no hardware, no video files: a fake perception stage returns one pedestrian
+at a chosen pixel, and the real controller, policy, link and event log all run. This
+is the test that proves a request actually travels the whole path and comes back
+granted — the thing most likely to break silently.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from adaptive_crossing.config import Config, load
+from adaptive_crossing.controller import CrossingSession
+from adaptive_crossing.events import EventLog
+from adaptive_crossing.link import DryRunLink, SimulatedSignal
+from adaptive_crossing.metrics import evaluate
+from adaptive_crossing.perception import PersonObservation
+
+# Inside the default crosswalk polygon (y grows downward, so 468 is the near curb).
+NEAR_CURB = (320.0, 468.0)
+FAR_CURB = (320.0, 310.0)
+
+
+class StubSource:
+    """Yields blank frames, then runs dry."""
+
+    name = "stub"
+
+    def __init__(self, frames: int = 6) -> None:
+        self._left = frames
+
+    def read(self):
+        from adaptive_crossing.capture import Frame
+
+        if self._left <= 0:
+            return None
+        self._left -= 1
+        return Frame(6 - self._left, np.zeros((480, 640, 3), dtype=np.uint8), 0.0)
+
+    def close(self) -> None:
+        pass
+
+
+class StubPerception:
+    def __init__(self, foot: tuple[float, float], track_id: int = 2) -> None:
+        self.foot = foot
+        self.track_id = track_id
+
+    def process(self, image) -> list[PersonObservation]:
+        return [
+            PersonObservation(
+                track_id=self.track_id,
+                foot_xy=self.foot,
+                confidence=0.9,
+                bbox=(self.foot[0] - 20, self.foot[1] - 80, self.foot[0] + 20, self.foot[1]),
+            )
+        ]
+
+
+def ped_phase_signal(phase_ms: int = 7000) -> SimulatedSignal:
+    """A simulated MCU that is already in a pedestrian phase."""
+    return SimulatedSignal(cycle=(("PED_GREEN", phase_ms),))
+
+
+def run_session(foot, dry_run=False, phase_ms=7000, frames=6, tmp_path=None):
+    cfg: Config = load()
+    link = DryRunLink(ped_phase_signal(phase_ms))
+    log = EventLog(tmp_path / "session.jsonl") if tmp_path else None
+    session = CrossingSession(
+        cfg, link, StubSource(frames), StubPerception(foot), log=log, dry_run=dry_run
+    )
+    stats = session.run()
+    return session, stats, tmp_path / "session.jsonl" if tmp_path else None
+
+
+def test_slow_pedestrian_near_curb_triggers_one_request(tmp_path):
+    session, stats, log_path = run_session(NEAR_CURB, tmp_path=tmp_path)
+    assert stats.requests == 1
+    assert stats.granted == 1
+    assert stats.extensions_ms == 7000
+    assert log_path.exists()
+
+
+def test_request_is_not_repeated_every_frame(tmp_path):
+    # Six frames, same track: one ask, not six.
+    _, stats, _ = run_session(NEAR_CURB, frames=12, tmp_path=tmp_path)
+    assert stats.requests == 1
+
+
+def test_pedestrian_already_across_does_not_trigger(tmp_path):
+    _, stats, _ = run_session(FAR_CURB, tmp_path=tmp_path)
+    assert stats.requests == 0
+    assert stats.granted == 0
+
+
+def test_dry_run_logs_decision_without_asking(tmp_path):
+    _, stats, log_path = run_session(NEAR_CURB, dry_run=True, tmp_path=tmp_path)
+    assert stats.requests == 1
+    assert stats.granted == 0
+    summary = evaluate(log_path)
+    assert summary["dry_run_requests"] == 1
+    assert summary["granted"] == 0
+
+
+def test_session_log_records_phase_and_tracks(tmp_path):
+    _, _, log_path = run_session(NEAR_CURB, tmp_path=tmp_path)
+    summary = evaluate(log_path)
+    assert summary["frames"] == 6
+    assert summary["frames_with_people"] == 6
+    assert summary["detection_coverage"] == pytest.approx(1.0)
+
+
+def test_no_state_means_no_request(tmp_path):
+    """A link that never reports a phase must not produce speculative requests."""
+    cfg = load()
+    session = CrossingSession(
+        cfg, DryRunLink(SimulatedSignal(cycle=(("PED_GREEN", 7000),))),
+        StubSource(3), StubPerception(NEAR_CURB),
+    )
+    session.current_state = lambda now: None  # type: ignore[assignment]
+    stats = session.run()
+    assert stats.requests == 0

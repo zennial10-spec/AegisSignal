@@ -1,0 +1,13 @@
+numpy>=1.26
+pyyaml>=6.0
+pyserial>=3.5
+# Vision stack. Large; the physics-free parts of the project (policy, protocol,
+# metrics) run and test without it.
+ultralytics>=8.2
+opencv-python>=4.9
+# Dashboard.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+# Evaluation tooling.
+pytest>=8.0

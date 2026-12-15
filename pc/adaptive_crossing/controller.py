@@ -1,0 +1,341 @@
+"""The session loop: frames in, decisions out, everything logged.
+
+One pass of the loop:
+
+    frame -> perception -> ground plane -> speed estimate -> pedestrians
+          -> firmware state -> decision -> (maybe) request -> events
+
+The loop is deliberately synchronous and single-threaded. At 10-20 fps with a
+sub-100 ms decision, a simple loop beats a pipeline, and a simple loop is what you
+can defend in a report and debug at 2 a.m. before a deadline.
+
+Freshness rule: the firmware reports ``end_in_ms`` when it *sends*. By the time the
+PC acts on it, that number is stale. So the state is projected forward using the
+local monotonic clock, which is the same clock used to measure our own latency.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field, replace
+
+from .capture import Frame, FrameSource
+from .config import Config
+from .events import EventLog
+from .link import Link, LinkError
+from .perception import Perception, PersonObservation
+from .policy import Decision, Pedestrian, decide
+from .protocol import Ack, Extend, Hello, PhaseState, Ping
+from .zone import SpeedEstimator
+
+#: Log a track snapshot every N frames (~3 Hz at 15 fps): enough to replay, small
+#: enough to read.
+TRACK_LOG_EVERY = 5
+
+
+@dataclass
+class SessionStats:
+    frames: int = 0
+    frames_with_people: int = 0
+    observations: int = 0
+    requests: int = 0
+    granted: int = 0
+    rejected: int = 0
+    extensions_ms: int = 0
+    ack_rtts_s: list[float] = field(default_factory=list)
+    decision_latencies_s: list[float] = field(default_factory=list)
+
+    def summary(self) -> dict:
+        return {
+            "frames": self.frames,
+            "frames_with_people": self.frames_with_people,
+            "observations": self.observations,
+            "requests": self.requests,
+            "granted": self.granted,
+            "rejected": self.rejected,
+            "extensions_ms": self.extensions_ms,
+            "mean_ack_rtt_s": _mean(self.ack_rtts_s),
+            "mean_decision_latency_s": _mean(self.decision_latencies_s),
+        }
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+class CrossingSession:
+    """Drives one run. Owns no policy logic; that lives in :mod:`policy`."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        link: Link,
+        source: FrameSource,
+        perception: Perception | None = None,
+        log: EventLog | None = None,
+        dry_run: bool = False,
+    ) -> None:
+        self.cfg = cfg
+        self.link = link
+        self.source = source
+        self.perception = perception or Perception(cfg.perception)
+        self.log = log
+        self.dry_run = dry_run
+
+        self.zone = cfg.zone()
+        self.speeds = SpeedEstimator(min_samples=cfg.policy.min_speed_samples)
+        self.stats = SessionStats()
+
+        self._state: PhaseState | None = None
+        self._state_received_at = 0.0
+        self._last_ping = 0.0
+        self._request_seq = 0
+        self._sent_at: dict[str, float] = {}
+        self._asked: dict[int, set[int]] = {}
+        self._first_seen: dict[int, float] = {}
+        self._last_seen: dict[int, float] = {}
+        self._logged_phase: tuple[int, str] | None = None
+        #: Pedestrians inside the crosswalk on the most recent frame; for the dashboard.
+        self.last_in_zone = 0
+
+    # -- firmware state -------------------------------------------------- #
+
+    def current_state(self, now: float) -> PhaseState | None:
+        """Last known phase, with the deadline projected forward to *now*."""
+        if self._state is None:
+            return None
+        elapsed_ms = (now - self._state_received_at) * 1000.0
+        projected = max(self._state.end_in_ms - elapsed_ms, 0)
+        return replace(self._state, end_in_ms=int(projected))
+
+    def _absorb(self, messages: list, now: float) -> None:
+        for message in messages:
+            if isinstance(message, PhaseState):
+                self._state = message
+                self._state_received_at = message.received_at
+            elif isinstance(message, Ack):
+                sent_at = self._sent_at.pop(message.id, now)
+                rtt = now - sent_at
+                self.stats.ack_rtts_s.append(rtt)
+                if message.ok:
+                    self.stats.granted += 1
+                    self.stats.extensions_ms += message.granted_ms
+                else:
+                    self.stats.rejected += 1
+                if self.log:
+                    self.log.write(
+                        "ack",
+                        id=message.id,
+                        ok=message.ok,
+                        granted_ms=message.granted_ms,
+                        end_in_ms=message.end_in_ms,
+                        reason=message.reason,
+                        rtt_s=round(rtt, 4),
+                    )
+            elif isinstance(message, Hello) and self.log:
+                self.log.write(
+                    "hello",
+                    fw=message.fw,
+                    max_grants=message.limits.max_grants,
+                    want_ms_cap=message.limits.want_ms_cap,
+                    min_close_ms=message.limits.min_close_ms,
+                )
+
+    # -- pedestrians ------------------------------------------------------ #
+
+    def _pedestrians(
+        self, observations: list[PersonObservation], now: float
+    ) -> tuple[list[Pedestrian], list[dict]]:
+        pedestrians: list[Pedestrian] = []
+        snapshots: list[dict] = []
+
+        for obs in observations:
+            self._first_seen.setdefault(obs.track_id, now)
+            self._last_seen[obs.track_id] = now
+            if not self.zone.contains(*obs.foot_xy):
+                continue
+            ground = self.zone.ground_of(*obs.foot_xy)
+            self.speeds.update(obs.track_id, now, ground)
+            forward = self.zone.ground.forward_metres(ground)
+            speed = self.speeds.speed(obs.track_id)
+            pedestrians.append(
+                Pedestrian(
+                    track_id=obs.track_id,
+                    forward_m=forward,
+                    speed_mps=speed,
+                    confidence=obs.confidence,
+                )
+            )
+            snapshots.append(
+                {
+                    "id": obs.track_id,
+                    "fwd_m": round(forward, 3),
+                    "v_mps": None if speed is None else round(speed, 3),
+                    "conf": round(obs.confidence, 3),
+                }
+            )
+        return pedestrians, snapshots
+
+    def _prune(self, now: float) -> None:
+        stale = [tid for tid, seen in self._last_seen.items() if now - seen > 5.0]
+        for tid in stale:
+            self.speeds.forget(tid)
+            self._first_seen.pop(tid, None)
+            self._last_seen.pop(tid, None)
+
+    # -- decision --------------------------------------------------------- #
+
+    def _decide(self, state: PhaseState | None, pedestrians: list[Pedestrian]) -> Decision:
+        if state is None:
+            return Decision(False, 0, "no firmware state")
+        asked = self._asked.setdefault(state.cycle, set())
+        return decide(state, pedestrians, self.cfg.policy, frozenset(asked))
+
+    def _log_phase_change(self, state: PhaseState) -> None:
+        if self.log is None:
+            return
+        key = (state.cycle, state.phase)
+        if key != self._logged_phase:
+            self._logged_phase = key
+            self.log.write(
+                "phase",
+                cycle=state.cycle,
+                phase=state.phase,
+                end_in_ms=state.end_in_ms,
+                ext_ms=state.ext_ms,
+                grants=state.grants,
+            )
+
+    # -- main loop -------------------------------------------------------- #
+
+    def run(self, max_frames: int | None = None, on_frame=None) -> SessionStats:
+        try:
+            self.link.open()
+        except LinkError as exc:
+            if self.log:
+                self.log.write("link_error", msg=str(exc))
+                self.log.close()
+            raise
+
+        if self.log:
+            self.log.write(
+                "run",
+                camera=self.cfg.camera.source,
+                transport=self.cfg.link.transport,
+                dry_run=self.dry_run,
+                policy=dict(self.cfg.policy.__dict__),
+                crossing_length_m=self.cfg.calibration.crossing_length_m,
+            )
+
+        try:
+            while max_frames is None or self.stats.frames < max_frames:
+                frame = self.source.read()
+                if frame is None:
+                    break
+                self._step(frame, on_frame)
+        finally:
+            self.source.close()
+            self.link.close()
+            if self.log:
+                self.log.write("end", **self.stats.summary())
+                self.log.close()
+        return self.stats
+
+    def _step(self, frame: Frame, on_frame=None) -> None:
+        frame_started = time.monotonic()
+        observations = self.perception.process(frame.image)
+        decision_at = time.monotonic()
+
+        self.stats.frames += 1
+        self.stats.observations += len(observations)
+        if observations:
+            self.stats.frames_with_people += 1
+        self.stats.decision_latencies_s.append(decision_at - frame_started)
+
+        now = decision_at
+        pedestrians, snapshots = self._pedestrians(observations, now)
+        self.last_in_zone = len(pedestrians)
+        self._prune(now)
+
+        try:
+            self._absorb(self.link.poll(), now)
+        except LinkError:
+            self._state = None
+
+        if now - self._last_ping >= self.cfg.link.ping_interval_s:
+            try:
+                self.link.send(Ping(id=f"p{int(now * 1000)}"))
+                self._last_ping = now
+            except LinkError:
+                self._state = None
+
+        state = self.current_state(now)
+        decision = self._decide(state, pedestrians)
+
+        if state is not None:
+            self._log_phase_change(state)
+
+        if decision.request and state is not None:
+            self._issue_request(state, decision, now, frame_started)
+
+        if self.log and self.stats.frames % TRACK_LOG_EVERY == 0:
+            self.log.write(
+                "tracks",
+                in_zone=snapshots,
+                phase=None if state is None else state.phase,
+                cycle=None if state is None else state.cycle,
+            )
+
+        if on_frame is not None:
+            on_frame(
+                {
+                    "frame": frame.image,
+                    "observations": observations,
+                    "state": state,
+                    "decision": decision,
+                    "snapshots": snapshots,
+                }
+            )
+
+    def _issue_request(
+        self, state: PhaseState, decision: Decision, now: float, frame_started: float
+    ) -> None:
+        """Record the decision and, unless dry-running, ask the firmware."""
+        self._asked.setdefault(state.cycle, set()).update(decision.at_risk)
+        self.stats.requests += 1
+        request_id = f"{state.cycle}:{self._request_seq}"
+        self._request_seq += 1
+
+        worst = decision.at_risk[0]
+        if self.log:
+            self.log.write(
+                "decision",
+                id=request_id,
+                cycle=state.cycle,
+                phase=state.phase,
+                remaining_s=round(state.end_in_s, 3),
+                want_ms=decision.want_ms,
+                at_risk=list(decision.at_risk),
+                worst_track=worst,
+                required_s=round(decision.required_s.get(worst, 0.0), 3),
+                track_age_s=round(now - self._first_seen.get(worst, now), 3),
+                decision_latency_s=round(now - frame_started, 4),
+                dry_run=self.dry_run,
+                reason=decision.reason,
+            )
+
+        if self.dry_run:
+            return
+
+        self._sent_at[request_id] = time.monotonic()
+        try:
+            self.link.send(
+                Extend(
+                    id=request_id,
+                    cycle=state.cycle,
+                    want_ms=decision.want_ms,
+                    reason=decision.reason,
+                )
+            )
+        except LinkError:
+            self._state = None

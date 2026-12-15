@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Session logs and recorded media are data, not source.
+runs/
+*.jsonl
+*.mp4
+*.avi
+*.mov
+
+# Model weights are downloaded, not committed.
+*.pt
+*.onnx
+*.engine
+
+# PlatformIO
+firmware/**/.pio/
+firmware/**/.pioenvs/
+firmware/**/.piolibdeps/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

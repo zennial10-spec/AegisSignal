@@ -1,0 +1,49 @@
+# Rig configuration. Every number the system depends on lives here so a report can
+# quote the exact settings behind a run. See docs/wiring.md for calibration.
+
+camera:
+  source: webcam          # webcam | esp32 | file
+  index: 0
+  esp32_url: http://192.168.4.1/stream   # ESP32-CAM MJPEG endpoint
+  file: null
+  width: 640
+  height: 480
+
+link:
+  transport: dry_run      # dry_run | serial | http
+  serial_port: COM3
+  baud: 115200
+  esp32_base_url: http://192.168.4.1
+  timeout_s: 1.5
+  ping_interval_s: 0.5
+
+perception:
+  model: yolov8n-pose.pt
+  conf: 0.35
+  tracker: bytetrack.yaml
+  device: auto
+  imgsz: 640
+
+# Calibration: four image points and the tape-measured metres they correspond to.
+# Replace these with your own rig's numbers before trusting any distance output.
+calibration:
+  crossing_length_m: 4.0
+  crosswalk_polygon: [[120, 300], [520, 300], [560, 470], [80, 470]]
+  image_corners:  [[80, 470], [560, 470], [520, 300], [120, 300]]
+  ground_corners: [[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [0.0, 4.0]]
+
+policy:
+  walk_speed_floor_mps: 0.6     # accessibility floor, not the 1.2 m/s design speed
+  reaction_s: 1.0
+  latency_budget_s: 0.6
+  min_request_lead_s: 1.5
+  want_ms: 7000                 # prototype extension size
+  min_speed_samples: 5
+  exit_tolerance_m: 0.5
+
+logging:
+  dir: runs
+
+dashboard:
+  host: 127.0.0.1
+  port: 8000

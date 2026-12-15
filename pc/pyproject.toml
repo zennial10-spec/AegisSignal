@@ -1,0 +1,10 @@
+[project]
+name = "adaptive-crossing"
+version = "0.1.0"
+description = "Camera-assisted pedestrian phase extension for a signalized crosswalk"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
