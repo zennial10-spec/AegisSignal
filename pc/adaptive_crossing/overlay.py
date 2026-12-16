@@ -11,10 +11,18 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .perception import PersonObservation
+from .perception import KEYPOINT_CONF, PersonObservation
 from .policy import Decision
 from .protocol import PhaseState
 from .zone import CrosswalkZone
+
+#: COCO-17 skeleton, matching YOLOv8-pose keypoint indices.
+SKELETON_EDGES = (
+    (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6), (5, 6),
+    (5, 7), (7, 9), (6, 8), (8, 10),
+    (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15), (12, 14), (14, 16),
+)
 
 GREEN = (80, 220, 120)
 RED = (70, 70, 235)
@@ -60,6 +68,25 @@ def _banner(image: np.ndarray, state: PhaseState | None, decision: Decision | No
                     AMBER, 1, cv2.LINE_AA)
 
 
+def _draw_skeleton(canvas: np.ndarray, keypoints: np.ndarray | None, colour) -> None:
+    """Draw confident pose keypoints and the bones between them."""
+    if keypoints is None or len(keypoints) < 17:
+        return
+    points: list[tuple[int, int] | None] = []
+    for i in range(17):
+        x, y, conf = keypoints[i][:3]
+        if conf >= KEYPOINT_CONF and not (x == 0.0 and y == 0.0):
+            points.append((int(x), int(y)))
+        else:
+            points.append(None)
+    for a, b in SKELETON_EDGES:
+        if points[a] is not None and points[b] is not None:
+            cv2.line(canvas, points[a], points[b], colour, 2, cv2.LINE_AA)
+    for point in points:
+        if point is not None:
+            cv2.circle(canvas, point, 3, colour, -1, cv2.LINE_AA)
+
+
 def annotate(
     image: np.ndarray,
     observations: list[PersonObservation],
@@ -82,6 +109,7 @@ def annotate(
         inside = zone.contains(*obs.foot_xy)
         colour = RED if obs.track_id in at_risk else (GREEN if inside else GREY)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), colour, 2)
+        _draw_skeleton(canvas, obs.keypoints, colour)
 
         fx, fy = (int(v) for v in obs.foot_xy)
         cv2.circle(canvas, (fx, fy), 4, colour, -1)
