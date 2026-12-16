@@ -26,6 +26,8 @@ from .link import Link, LinkError
 from .perception import Perception, PersonObservation
 from .policy import Decision, Pedestrian, decide
 from .protocol import Ack, Extend, Hello, PhaseState, Ping
+from .safety import AlertDispatcher, SafetyMonitor
+from .vlm import VlmAdvisor
 from .zone import SpeedEstimator
 
 #: Log a track snapshot every N frames (~3 Hz at 15 fps): enough to replay, small
@@ -44,6 +46,12 @@ class SessionStats:
     extensions_ms: int = 0
     ack_rtts_s: list[float] = field(default_factory=list)
     decision_latencies_s: list[float] = field(default_factory=list)
+    person_inference_s: list[float] = field(default_factory=list)
+    vehicle_inference_s: list[float] = field(default_factory=list)
+    duration_s: float = 0.0
+    safety_counts: dict[str, int] = field(default_factory=dict)
+    safety: dict = field(default_factory=dict)
+    vlm: dict = field(default_factory=dict)
 
     def summary(self) -> dict:
         return {
@@ -56,6 +64,15 @@ class SessionStats:
             "extensions_ms": self.extensions_ms,
             "mean_ack_rtt_s": _mean(self.ack_rtts_s),
             "mean_decision_latency_s": _mean(self.decision_latencies_s),
+            "mean_person_inference_s": _mean(self.person_inference_s),
+            "mean_vehicle_inference_s": _mean(self.vehicle_inference_s),
+            "duration_s": round(self.duration_s, 6),
+            "fps": round(self.frames / self.duration_s, 2)
+            if self.duration_s > 1e-6
+            else None,
+            "safety_counts": dict(self.safety_counts),
+            "safety": dict(self.safety),
+            "vlm": dict(self.vlm),
         }
 
 
@@ -74,6 +91,7 @@ class CrossingSession:
         perception: Perception | None = None,
         log: EventLog | None = None,
         dry_run: bool = False,
+        vlm: VlmAdvisor | None = None,
     ) -> None:
         self.cfg = cfg
         self.link = link
@@ -104,6 +122,89 @@ class CrossingSession:
         self.last_in_zone = 0
         self.last_decision: Decision | None = None
         self.last_snapshots: list[dict] = []
+
+        # -- road-safety advisory layer (never writes to the signal link) --- #
+        self.night = False
+        self.last_vehicles: list = []
+        self.last_vehicle_speeds: dict[int, float] = {}
+        self._pending_safety: list[dict] = []
+        self._last_safety_error: str | None = None
+        self._vehicle_error_logged: str | None = None
+        self._cached_vehicles: list = []
+        self._vehicles_seen = False
+        self.safety: SafetyMonitor | None = None
+        self.vlm: VlmAdvisor | None = vlm
+        self._last_vlm_at = -1e18
+        if self.vlm is None and cfg.vlm.enabled:
+            self.vlm = VlmAdvisor(cfg.vlm)
+        if cfg.safety.enabled:
+            dispatcher = None
+            if cfg.safety.alert_webhook_url:
+                dispatcher = AlertDispatcher(
+                    cfg.safety.alert_webhook_url, cfg.safety.alert_webhook_timeout_s
+                )
+            tag = log.path.stem if log is not None else time.strftime("session-%Y%m%d-%H%M%S")
+            self.safety = SafetyMonitor(
+                cfg.safety,
+                self.zone,
+                emit=self._emit_safety,
+                evidence_dir=cfg.safety.evidence_dir,
+                session_tag=tag,
+                dispatcher=dispatcher,
+                vehicle_frame_interval_s=1.0 / max(
+                    1.0, 15.0 / max(cfg.perception.vehicle_every_n_frames, 1)
+                ),
+            )
+
+    # -- road-safety advisory layer --------------------------------------- #
+
+    def _emit_safety(self, kind: str, event: dict) -> None:
+        self.stats.safety_counts[kind] = self.stats.safety_counts.get(kind, 0) + 1
+        self._pending_safety.append({"kind": kind, **event})
+        if self.log:
+            self.log.write("safety", kind=kind, **event)
+
+    def _emit_safety_error(self, where: str, error: Exception) -> None:
+        self._emit_safety(
+            "safety_error",
+            {
+                "severity": "warning",
+                "message": f"safety layer error ({where}): {error}",
+                "where": where,
+                "error": str(error),
+            },
+        )
+
+    def _guard_safety(self, where: str, fn, *args, **kwargs):
+        """Run an advisory safety step without letting it stop the crossing loop."""
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # advisory layer is isolated from control
+            self._emit_safety_error(where, exc)
+            return None
+
+    def _detect_vehicles(self, image) -> list:
+        if self.safety is None:
+            return []
+        process = getattr(self.perception, "process_vehicles", None)
+        if not callable(process):
+            return []
+        started = time.monotonic()
+        try:
+            vehicles = self._guard_safety("vehicles", process, image)
+        finally:
+            self.stats.vehicle_inference_s.append(time.monotonic() - started)
+        vehicles = list(vehicles or [])
+        error = getattr(self.perception, "vehicle_error", None)
+        if error and error != self._vehicle_error_logged:
+            self._vehicle_error_logged = str(error)
+            payload = {
+                "severity": "info",
+                "message": f"vehicle detector unavailable: {error}",
+                "error": str(error),
+            }
+            self._emit_safety("vehicle_detector_unavailable", payload)
+        return vehicles
 
     # -- firmware state -------------------------------------------------- #
 
@@ -228,11 +329,13 @@ class CrossingSession:
 
     # -- decision --------------------------------------------------------- #
 
-    def _decide(self, state: PhaseState | None, pedestrians: list[Pedestrian]) -> Decision:
+    def _decide(
+        self, state: PhaseState | None, pedestrians: list[Pedestrian], night: bool = False
+    ) -> Decision:
         if state is None:
             return Decision(False, 0, "no firmware state")
         asked = self._asked.setdefault(state.cycle, set())
-        return decide(state, pedestrians, self.cfg.policy, frozenset(asked))
+        return decide(state, pedestrians, self.cfg.policy, frozenset(asked), night=night)
 
     def _service_pending(self, state: PhaseState | None, now: float) -> None:
         """Recover or retry requests whose ack has not arrived.
@@ -317,6 +420,7 @@ class CrossingSession:
     # -- main loop -------------------------------------------------------- #
 
     def run(self, max_frames: int | None = None, on_frame=None) -> SessionStats:
+        run_started = time.perf_counter()
         try:
             self.link.open()
         except LinkError as exc:
@@ -333,6 +437,11 @@ class CrossingSession:
                 dry_run=self.dry_run,
                 policy=dict(self.cfg.policy.__dict__),
                 crossing_length_m=self.cfg.calibration.crossing_length_m,
+                speed_limit_kmh=self.cfg.safety.speed_limit_kmh,
+                speed_tolerance_kmh=self.cfg.safety.speed_tolerance_kmh,
+                vehicle_model=self.cfg.perception.vehicle_model,
+                vehicle_every_n_frames=self.cfg.perception.vehicle_every_n_frames,
+                vlm_model=None if self.vlm is None else self.cfg.vlm.model,
             )
 
         try:
@@ -344,6 +453,16 @@ class CrossingSession:
                     continue
                 self._step(frame, on_frame)
         finally:
+            self.stats.duration_s = max(time.perf_counter() - run_started, 1e-9)
+            if self.vlm is not None:
+                # Drain any in-flight inference before closing the worker
+                for item in self.vlm.drain():
+                    self._emit_safety(str(item.get("kind", "vlm_advisory")), item)
+                self.stats.vlm = self.vlm.status()
+                self.vlm.close()
+            if self.safety is not None:
+                self.stats.safety = self.safety.summary()
+                self.safety.close()
             self.source.close()
             self.link.close()
             if self.log:
@@ -384,16 +503,30 @@ class CrossingSession:
 
     def _step(self, frame: Frame, on_frame=None) -> None:
         frame_started = time.monotonic()
+        # Cheap light check first so the policy and perception know it is night
+        # before this frame's decision; wrapped because safety is advisory only.
+        night = self.night
+        if self.safety is not None:
+            result = self._guard_safety(
+                "observe_light", self.safety.observe_light, frame.image, frame_started
+            )
+            if result is not None:
+                night = bool(result)
+        self.night = night
+        set_night = getattr(self.perception, "set_night_mode", None)
+        if callable(set_night):
+            self._guard_safety("set_night_mode", set_night, night)
+        inference_started = time.monotonic()
         observations = self.perception.process(frame.image)
-        decision_at = time.monotonic()
+        perception_done = time.monotonic()
+        self.stats.person_inference_s.append(perception_done - inference_started)
 
         self.stats.frames += 1
         self.stats.observations += len(observations)
         if observations:
             self.stats.frames_with_people += 1
-        self.stats.decision_latencies_s.append(decision_at - frame_started)
 
-        now = decision_at
+        now = perception_done
         pedestrians, snapshots = self._pedestrians(observations, now)
         self.last_in_zone = len(pedestrians)
         self._prune(now)
@@ -413,7 +546,8 @@ class CrossingSession:
         state = self.current_state(now)
         self._service_pending(state, now)
         state = self.current_state(now)
-        decision = self._decide(state, pedestrians)
+        decision = self._decide(state, pedestrians, night=night)
+        self.stats.decision_latencies_s.append(time.monotonic() - frame_started)
         self.last_decision = decision
         self.last_snapshots = snapshots
 
@@ -423,14 +557,81 @@ class CrossingSession:
         if decision.request and state is not None:
             self._issue_request(state, decision, now, frame_started)
 
+        # Advisory safety analysis runs after the timing decision so a slow
+        # vehicle detector can never delay an extension request. It never sends
+        # anything on the signal link.
+        vehicles: list = []
+        vehicle_snapshots: list[dict] = []
+        safety_now = time.monotonic()
+        if self.safety is not None:
+            cadence = max(int(self.cfg.perception.vehicle_every_n_frames), 1)
+            fresh = (
+                cadence == 1
+                or not self._vehicles_seen
+                or (self.stats.frames - 1) % cadence == 0
+            )
+            if fresh:
+                vehicles = self._detect_vehicles(frame.image)
+                self._cached_vehicles = vehicles
+                self._vehicles_seen = True
+            else:
+                vehicles = self._cached_vehicles
+            self.last_vehicles = vehicles
+            result = self._guard_safety(
+                "analyze",
+                self.safety.analyze,
+                frame.image,
+                observations,
+                vehicles,
+                state,
+                pedestrians,
+                safety_now,
+                update_vehicles=fresh,
+            )
+            vehicle_snapshots = list(result or [])
+            self.last_vehicle_speeds = dict(self.safety.vehicle_speeds)
+
+        # Optional VLM notes: drain worker results on the main thread, then submit
+        # the latest frame for a triggered or periodic note. Never awaited here.
+        if self.vlm is not None:
+            for item in self.vlm.drain():
+                kind = str(item.get("kind", "vlm_advisory"))
+                payload = {k: v for k, v in item.items() if k != "kind"}
+                self._emit_safety(kind, payload)
+            triggers = set(self.cfg.vlm.trigger_kinds)
+            triggered = [
+                e.get("kind")
+                for e in self._pending_safety
+                if e.get("kind") in triggers
+            ]
+            if triggered:
+                if self.vlm.submit(frame.image, reason=str(triggered[-1])):
+                    self._last_vlm_at = safety_now
+            elif (
+                self.cfg.vlm.interval_s > 0
+                and safety_now - self._last_vlm_at >= self.cfg.vlm.interval_s
+            ):
+                if self.vlm.submit(frame.image, reason="periodic"):
+                    self._last_vlm_at = safety_now
+
         if self.log and self.stats.frames % TRACK_LOG_EVERY == 0:
             self.log.write(
                 "tracks",
                 in_zone=snapshots,
                 phase=None if state is None else state.phase,
                 cycle=None if state is None else state.cycle,
+                night=night,
             )
+            if self.safety is not None:
+                self.log.write(
+                    "vehicles",
+                    vehicles=vehicle_snapshots,
+                    phase=None if state is None else state.phase,
+                    cycle=None if state is None else state.cycle,
+                )
 
+        safety_events = self._pending_safety
+        self._pending_safety = []
         if on_frame is not None:
             on_frame(
                 {
@@ -439,6 +640,13 @@ class CrossingSession:
                     "state": state,
                     "decision": decision,
                     "snapshots": snapshots,
+                    "vehicles": vehicles,
+                    "vehicle_speeds": dict(self.last_vehicle_speeds),
+                    "night": night,
+                    "emergency": bool(
+                        self.safety is not None and self.safety.emergency_active(safety_now)
+                    ),
+                    "safety_events": safety_events,
                 }
             )
 
@@ -464,7 +672,7 @@ class CrossingSession:
                 worst_track=worst,
                 required_s=round(decision.required_s.get(worst, 0.0), 3),
                 track_age_s=round(now - self._first_seen.get(worst, now), 3),
-                decision_latency_s=round(now - frame_started, 4),
+                decision_latency_s=round(time.monotonic() - frame_started, 4),
                 dry_run=self.dry_run,
                 reason=decision.reason,
             )

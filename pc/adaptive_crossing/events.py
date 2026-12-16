@@ -30,9 +30,9 @@ class EventLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = self.path.open("w", encoding="utf-8")
 
-    def write(self, kind: str, **fields: Any) -> None:
+    def write(self, event_type: str, /, **fields: Any) -> None:
         record = {
-            "t": kind,
+            "t": event_type,
             "ts": round(time.monotonic(), 4),
             "wall": datetime.now().isoformat(timespec="milliseconds"),
         }

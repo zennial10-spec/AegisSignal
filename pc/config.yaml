@@ -28,6 +28,10 @@ perception:
   imgsz: 640
   aid_model: null          # fine-tuned cane/crutch/wheelchair/walker detector (v0.3)
   aid_conf: 0.35
+  night_conf: 0.25        # lower person threshold in low light (more recall)
+  vehicle_model: yolov8n.pt  # COCO vehicle detector for advisory safety; null = off
+  vehicle_conf: 0.35
+  vehicle_every_n_frames: 2  # run vehicle model every Nth frame; cache between
 
 # Calibration: four image points and the tape-measured metres they correspond to.
 # Replace these with your own rig's numbers before trusting any distance output.
@@ -57,6 +61,45 @@ policy:
   exit_tolerance_m: 0.5
   group_radius_m: 1.5
   group_gap_forward_m: 2.0
+
+# Advisory road-safety layer. Never writes to the signal link: it only logs
+# events, saves reviewable evidence frames, runs night mode (earlier asks) and
+# can POST metadata to an operator-configured webhook. It never identifies people
+# and never files an automatic complaint.
+safety:
+  enabled: true
+  speed_limit_kmh: 30.0
+  speed_tolerance_kmh: 5.0
+  overspeed_min_samples: 5
+  harsh_brake_mps2: 4.0
+  stopped_vehicle_s: 1.5
+  near_miss_ttc_s: 2.0
+  near_miss_min_speed_mps: 2.0
+  near_miss_max_distance_m: 8.0
+  night_luma_threshold: 55.0
+  night_exit_luma: 75.0
+  emergency_flash_window_s: 2.5
+  emergency_min_flashes: 2
+  emergency_require_vehicle: true
+  evidence_dir: runs/evidence
+  save_evidence_frames: true
+  alert_webhook_url: null   # authorised operator endpoint; metadata only, human review required
+
+# Optional VLM scene notes (advisory, async, off by default; `run --vlm` enables).
+# Never part of the decision or signal path; local Hugging Face model, review required.
+vlm:
+  enabled: false
+  model: HuggingFaceTB/SmolVLM-256M-Instruct
+  device: auto
+  max_new_tokens: 48
+  interval_s: 10.0
+  trigger_kinds:
+    - overspeed
+    - conflict
+    - near_miss
+    - possible_incident
+    - pedestrian_down
+    - emergency_vehicle
 
 logging:
   dir: runs

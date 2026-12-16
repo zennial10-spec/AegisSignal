@@ -11,3 +11,7 @@ uvicorn[standard]>=0.29
 python-multipart>=0.0.9
 # Evaluation tooling.
 pytest>=8.0
+
+# Optional local VLM backend (only used with --vlm or vlm.enabled).
+# Install with: pip install -r requirements.txt -c constraints-vlm.txt
+# or pip install transformers>=4.50 pillow>=10.0

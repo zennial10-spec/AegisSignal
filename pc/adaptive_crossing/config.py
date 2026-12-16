@@ -13,6 +13,8 @@ from pathlib import Path
 import yaml
 
 from .policy import PolicyConfig
+from .safety import SafetyConfig
+from .vlm import VlmConfig
 from .zone import CrosswalkZone, GroundPlane
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config.yaml"
@@ -58,6 +60,14 @@ class PerceptionConfig:
     #: Optional fine-tuned detection model with classes cane/crutch/wheelchair/walker.
     aid_model: str | None = None
     aid_conf: float = 0.35
+    #: Person confidence at night (lower = more recall, more false positives).
+    night_conf: float = 0.25
+    #: Optional COCO vehicle detector for road-safety monitoring (null disables).
+    vehicle_model: str | None = "yolov8n.pt"
+    vehicle_conf: float = 0.35
+    #: Run vehicle inference every Nth frame; cached boxes fill the others. Saves
+    #: the second model's cost without stalling the pedestrian pose path.
+    vehicle_every_n_frames: int = 2
 
 
 @dataclass(frozen=True)
@@ -100,6 +110,8 @@ class Config:
     perception: PerceptionConfig = field(default_factory=PerceptionConfig)
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
+    safety: SafetyConfig = field(default_factory=SafetyConfig)
+    vlm: VlmConfig = field(default_factory=VlmConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
 
@@ -131,6 +143,8 @@ def load(path: str | Path | None = None) -> Config:
         perception=_section(PerceptionConfig, raw.get("perception")),
         calibration=_section(CalibrationConfig, raw.get("calibration")),
         policy=_section(PolicyConfig, policy_raw),
+        safety=_section(SafetyConfig, raw.get("safety")),
+        vlm=_section(VlmConfig, raw.get("vlm")),
         logging=_section(LoggingConfig, raw.get("logging")),
         dashboard=_section(DashboardConfig, raw.get("dashboard")),
     )

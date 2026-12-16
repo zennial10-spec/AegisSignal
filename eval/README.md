@@ -90,6 +90,24 @@ Report held-out precision/recall from a separate stretch of video, not a random
 frame split of the same clip. The counterfactual report then shows how many formerly
 missed/insufficient phases carry an aid class with its conservative speed floor.
 
+## E. Road-safety evidence and performance (no hardware required)
+
+```bash
+cd pc
+python tools/benchmark.py --frames 40 --warmup 5 --vlm --out ../eval/benchmark.json
+python tools/vlm_check.py --json
+python tools/export_incidents.py runs/session-....jsonl --out incident-review.zip
+```
+
+`eval/benchmark.json` compares pose-only, every-frame vehicle inference and the
+cadence-2 loop, plus local VLM latency. `docs/performance.md` explains the
+measured speedup and why camera/link hardware remains the unmeasured live floor.
+
+The incident ZIP contains `manifest.json` and hash-verified evidence JPEGs. It is
+for human review only: no identity inference and no automatic authority report.
+The session report (`/report` in the dashboard) shows safety counts, speed
+statistics and evidence links; definitions are in `docs/metrics.md`.
+
 ## Keeping the repo clean
 
 `runs/`, `*.jsonl`, `*.mp4` and `*.pt` are git-ignored. Commit clips only if they are

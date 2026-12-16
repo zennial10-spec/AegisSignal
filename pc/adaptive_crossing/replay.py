@@ -167,6 +167,11 @@ def simulate(
             if remaining <= 0:
                 continue
             peds = _pedestrians(sample["in_zone"])
+            # night flag is present on track samples logged after the safety/night update
+            night = any(
+                track.get("night") is True
+                for track in sample.get("in_zone") or ()
+            )
             state = PhaseState(
                 seq=0,
                 cycle=segment["cycle"],
@@ -178,7 +183,7 @@ def simulate(
                 grants=grants_used,
                 pc_link=True,
             )
-            decision = decide(state, peds, cfg, frozenset(asked))
+            decision = decide(state, peds, cfg, frozenset(asked), night=night)
             if not decision.request:
                 continue
             requests += 1

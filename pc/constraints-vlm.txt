@@ -1,0 +1,3 @@
+# Optional VLM dependencies for --vlm / vlm.enabled
+transformers>=4.50
+pillow>=10.0

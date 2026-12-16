@@ -34,13 +34,51 @@ stack cannot produce an unbounded signal.
 4. The next phase starts at the *scheduled* boundary, not at the moment the loop
    happened to notice. Otherwise a slow loop pass would silently stretch every cycle.
 
+## Advisory road-safety layer (new, PC only)
+
+The vehicle/night/incident/VLM additions do not change the control contract. They
+have no reference to `Link.send`, and they emit no new protocol command. Their
+only influence on timing is the **night** flag passed to the existing deterministic
+policy, where it can increase the early-ask margin (never decrease it). Firmware
+clamps and heartbeat failure behaviour are unchanged.
+
+| Advisory output | What it means | What it must not be read as |
+|---|---|---|
+| `overspeed` | Sustained camera/homography estimate above limit + tolerance | Calibrated radar/lidar evidence or an automatic fine |
+| `harsh_brake` / `possible_incident` | Deceleration or stopped-vehicle screening cue | Proof that a collision occurred |
+| `conflict` / `near_miss` | Vehicle/pedestrian zone and closing-time heuristic | Legal fault assignment |
+| `pedestrian_down` | Horizontal-pose heuristic for human review | Medical diagnosis |
+| `emergency_vehicle` | Repeated red+blue flashes with a vehicle present | Permission to preempt the signal |
+| `vlm_advisory` | Optional local VLM scene note, `review_required: true` | Identity, intent, or verified incident classification |
+
+Evidence JPEGs are local files with SHA-256 in the JSONL log. The dashboard
+serves only validated filenames from the configured evidence directory, and
+`tools/export_incidents.py` refuses missing/mismatched evidence when building a
+review ZIP. An optional operator webhook sends metadata only, on a best-effort
+background thread. **There is no facial recognition, criminal-suspicion model,
+identity inference, automatic fine, or automatic police report.** A person must
+review the event and evidence before any external action.
+
+### Failure containment
+
+- Vehicle-model load/inference failure disables only vehicle monitoring and logs
+  `vehicle_detector_unavailable`; pedestrian processing continues.
+- Safety-monitor exceptions are caught by the controller and logged as
+  `safety_error`; the crossing loop continues on its fixed/firmware timing.
+- VLM load/inference failure becomes `vlm_error`; the worker is asynchronous and
+  keeps only the newest unstarted frame, so slow inference cannot build an
+  unbounded queue or delay an extension request.
+- Evidence-write failure leaves the structured event but no fabricated evidence
+  reference. Webhook failure is isolated from the local session.
+
 ## What is deliberately not implemented
 
 - No "shorten the phase" request. Not needed, and it is the dangerous direction.
 - No learned end-to-end controller. A policy you cannot read is a policy you cannot
   defend in front of a crossing.
-- No VLM in the timing path. A language model is advisory at most: it can raise a
-  flag for a human or annotate a log, never move a deadline.
+- No VLM in the timing path. The optional local VLM is advisory only: it annotates
+  a log for a human, never moves a deadline, and runs asynchronously so its
+  measured ~1.5 s warm inference cannot block a ~13 ms pose decision.
 - No automatic restart of a stuck phase from the PC. If the MCU is confused, the
   correct behaviour is to notice, not to paper over it.
 
@@ -60,7 +98,7 @@ Honest list, for the report:
 ## Fault-injection matrix
 
 Every fault below is exercised without hardware by `pc/tools/fault_check.py`
-(13/13 checks) or the pytest suite (100 tests). The firmware clamp rules are also
+(13/13 checks) or the pytest suite (116 tests). The firmware clamp rules are also
 tested against the real v0.2.0 board by `pc/tools/hw_check.py` (7/7).
 
 | Fault injected | Expected safe behaviour | Evidence |
@@ -77,6 +115,8 @@ tested against the real v0.2.0 board by `pc/tools/hw_check.py` (7/7).
 | ACK lost after firmware applied grant | `state.grants` advanced → outcome recovered from state, no duplicate request or grant | `test_controller.py`, `fault_check` |
 | Camera / MJPEG stream drops | Controller closes old source, logs reconnect, reopens after `camera.reconnect_s` and continues | `test_controller.py`, `fault_check`; `camera.reconnect_s: 1.0` default |
 | No firmware state | No speculative request; fixed timing | `test_controller.py`, `fault_check` |
+| Safety/VLM exception or missing model | Advisory layer logs the failure; crossing loop and firmware timing continue | `test_safety.py`, controller `_guard_safety`, async `VlmAdvisor` |
+| Evidence filename/path traversal or hash mismatch | Dashboard returns 404; incident export refuses the file | `test_safety.py`, `tools/export_incidents.py` |
 
 Not covered by automated tests: `millis()` rollover across 49.7 days (rollover-safe
 comparison is used in firmware; not practical to soak here), physical lamp failure,

@@ -47,6 +47,20 @@ class PersonObservation:
 #: Assistive-device class names emitted by the aid detector (see pc/tools/train_aids.py).
 AID_CLASSES = ("cane", "crutch", "wheelchair", "walker")
 
+#: COCO vehicle classes used by the road-safety advisory layer.
+VEHICLE_CLASSES = ("bicycle", "car", "motorcycle", "bus", "truck")
+
+
+@dataclass(frozen=True)
+class VehicleObservation:
+    """One vehicle in one frame, reduced to a ground-contact point and class."""
+
+    track_id: int
+    vehicle_class: str
+    foot_xy: tuple[float, float]
+    confidence: float
+    bbox: tuple[float, float, float, float]
+
 
 def attach_mobility_hints(
     observations: list[PersonObservation],
@@ -120,6 +134,11 @@ class Perception:
         self.cfg = cfg
         self._model = None
         self._aid_model = None
+        self._vehicle_model = None
+        self._vehicle_failed = False
+        self._night = False
+        #: Set once if the optional vehicle detector cannot be loaded; controller logs it.
+        self.vehicle_error: str | None = None
 
     def _load(self):
         if self._model is None:
@@ -127,6 +146,10 @@ class Perception:
 
             self._model = YOLO(self.cfg.model)
         return self._model
+
+    def set_night_mode(self, night: bool) -> None:
+        """Low light: optionally lower person confidence, never raise thresholds."""
+        self._night = bool(night)
 
     def _device(self):
         if self.cfg.device and self.cfg.device != "auto":
@@ -141,11 +164,14 @@ class Perception:
     def process(self, image: np.ndarray) -> list[PersonObservation]:
         """Detect + track + pose for one frame."""
         model = self._load()
+        conf = self.cfg.conf
+        if self._night:
+            conf = min(conf, self.cfg.night_conf)
         results = model.track(
             source=image,
             persist=True,
             classes=[0],  # person
-            conf=self.cfg.conf,
+            conf=conf,
             imgsz=self.cfg.imgsz,
             tracker=self.cfg.tracker,
             device=self._device(),
@@ -189,6 +215,72 @@ class Perception:
         if observations and self.cfg.aid_model:
             observations = attach_mobility_hints(observations, self._aid_boxes(image))
         return observations
+
+    def _load_vehicle_model(self):
+        if self._vehicle_model is None:
+            from ultralytics import YOLO
+
+            self._vehicle_model = YOLO(self.cfg.vehicle_model)
+        return self._vehicle_model
+
+    def process_vehicles(self, image: np.ndarray) -> list[VehicleObservation]:
+        """Detect + track road vehicles with the optional COCO model.
+
+        A missing or unloadable model disables vehicle monitoring for the session
+        instead of stopping the pedestrian crossing loop; ``vehicle_error`` carries
+        the reason for one log entry.
+        """
+        if not self.cfg.vehicle_model or self._vehicle_failed:
+            return []
+        try:
+            model = self._load_vehicle_model()
+            names = model.names
+            name_by_id = (
+                {int(k): str(v).lower() for k, v in names.items()}
+                if isinstance(names, dict)
+                else {int(i): str(v).lower() for i, v in enumerate(names)}
+            )
+            class_ids = [idx for idx, name in name_by_id.items() if name in VEHICLE_CLASSES]
+            results = model.track(
+                source=image,
+                persist=True,
+                classes=class_ids,
+                conf=self.cfg.vehicle_conf,
+                imgsz=self.cfg.imgsz,
+                tracker=self.cfg.tracker,
+                device=self._device(),
+                verbose=False,
+            )
+        except Exception as exc:  # optional layer: cannot take the controller down
+            self.vehicle_error = str(exc)
+            self._vehicle_failed = True
+            return []
+        if not results:
+            return []
+        result = results[0]
+        boxes = result.boxes
+        if boxes is None or len(boxes) == 0 or boxes.id is None:
+            return []
+        ids = boxes.id.cpu().numpy().astype(int)
+        xyxy = boxes.xyxy.cpu().numpy()
+        confs = boxes.conf.cpu().numpy()
+        classes = boxes.cls.cpu().numpy().astype(int)
+        out: list[VehicleObservation] = []
+        for i in range(len(xyxy)):
+            name = name_by_id.get(int(classes[i]))
+            if name not in VEHICLE_CLASSES:
+                continue
+            x1, y1, x2, y2 = (float(v) for v in xyxy[i])
+            out.append(
+                VehicleObservation(
+                    track_id=int(ids[i]),
+                    vehicle_class=name,
+                    foot_xy=((x1 + x2) / 2.0, y2),
+                    confidence=float(confs[i]),
+                    bbox=(x1, y1, x2, y2),
+                )
+            )
+        return out
 
     def _aid_boxes(self, image: np.ndarray) -> list[tuple[str, float, tuple[float, float, float, float]]]:
         """Run the optional assistive-device detector and return known aid boxes."""

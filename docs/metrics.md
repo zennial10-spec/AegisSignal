@@ -1,7 +1,9 @@
 # Metrics: definitions, formulas, and how to defend them
 
-The project makes three claims. Each has exactly one definition, fixed before any
-data was collected, and each is computable from a session log with no manual step.
+The original crossing project makes three claims. Each has exactly one definition,
+fixed before any data was collected, and each is computable from a session log with
+no manual step. The newer road-safety/VLM layer adds observational metrics below;
+they are advisory measurements, not new claims about signal-control correctness.
 
 ## 1. Detection quality
 
@@ -28,11 +30,12 @@ continuity the policy depends on.
 Two intervals, deliberately separated.
 
 ```
-decision_latency = t_decision − t_frame_captured
-response_time    = t_ack − t_decision
+decision_latency = t_decision – t_frame_processing_started
+response_time    = t_ack – t_decision
 ```
 
-- `decision_latency` is the model's fault if it is slow.
+- `decision_latency` covers frame processing through the actual policy decision;
+  it excludes time spent waiting for/reading the camera source.
 - `response_time` is the link's and the firmware's fault.
 
 Reporting a single fused number lets a slow laptop masquerade as a slow traffic
@@ -77,6 +80,40 @@ extension looks necessary.
 - Whether the extension was *sufficient*. A person still crossing after +7 s is a
   policy failure this metric does not capture; check it by looking at whether any
   track was still in the zone at the extended deadline.
+
+## 4. Road-safety observations (advisory)
+
+Safety events are JSONL records of type `safety` with a `kind` such as `overspeed`,
+`conflict`, `near_miss`, `possible_incident`, `pedestrian_down`,
+`emergency_vehicle`, `night_mode` or `vlm_advisory`. `evaluate()` returns:
+
+- `safety_counts` — event count per kind, recomputed from the log rather than
+  trusting only the end-of-run counter.
+- `safety.max_speed_kmh`, `night_frames`, `vehicle_observations` — run-level
+  monitor summary.
+- `vehicles_tracked` — distinct vehicle track IDs in the logged vehicle snapshots.
+- `speed_samples`, `mean_speed_kmh`, `p95_speed_kmh` — distribution over the
+  vehicle snapshots written every fifth frame (~3 Hz at 15 FPS), not every frame.
+- `overspeed_sample_share` — fraction of those samples above
+  `speed_limit_kmh + speed_tolerance_kmh` from the run record. This is a
+  traffic-calming statistic, not a count of unique offences.
+
+Each event can carry `evidence_file` and `evidence_sha256`. The hash binds the
+structured event to the exact JPEG bytes; the export tool verifies it before
+creating a human-review bundle. Counts and speeds do not establish identity,
+intent, collision occurrence, or enforcement-grade speed.
+
+VLM notes are counted like other safety events and carry `model`, `reason`,
+`latency_s`, `advisory_only` and `review_required`. They are scene annotations,
+not verified detections.
+
+## 5. Processing latency
+
+The end record also carries `duration_s`, `fps`, `mean_person_inference_s`,
+`mean_vehicle_inference_s` and `mean_decision_latency_s`. Vehicle-inference mean
+is over frames on which the vehicle model actually ran (cadence default 2);
+person-inference mean is over every processed frame. For measured comparisons
+and the hardware floor, see `docs/performance.md`.
 
 ## Counterfactual replay (policy design space)
 

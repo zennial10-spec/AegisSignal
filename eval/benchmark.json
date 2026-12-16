@@ -1,0 +1,86 @@
+{
+  "timestamp": "2026-12-16T21:11:42",
+  "frames": 40,
+  "models": {
+    "device_requested": "auto",
+    "pose_model": "yolov8n-pose.pt",
+    "imgsz": 640,
+    "pose": {
+      "mean_ms": 13.367,
+      "p50_ms": 13.357,
+      "p95_ms": 18.216,
+      "min_ms": 5.737,
+      "fps_from_ms": 74.81
+    },
+    "vehicle_model": "yolov8n.pt",
+    "vehicle": {
+      "mean_ms": 11.318,
+      "p50_ms": 11.2,
+      "p95_ms": 12.495,
+      "min_ms": 10.389,
+      "fps_from_ms": 88.36
+    },
+    "vehicle_every_n_frames": 2,
+    "combined_expected": {
+      "with_cadence_ms": 19.026,
+      "with_cadence_fps": 52.56,
+      "vehicle_every_frame_ms": 24.685,
+      "speedup_vs_every_frame": 1.297
+    },
+    "interpretation": "model call latencies measured locally; camera capture and ESP32/UART round-trip are separate hardware floors"
+  },
+  "loop": {
+    "configured_cadence": 2,
+    "variants": {
+      "pose_only": {
+        "frames": 40,
+        "duration_s": 0.530308,
+        "loop_fps": 75.43,
+        "mean_frame_ms": 13.258,
+        "mean_person_inference_ms": 13.275,
+        "mean_vehicle_inference_ms": 0.0,
+        "mean_decision_latency_ms": 13.275,
+        "vehicle_model": null,
+        "vehicle_every_n_frames": 2,
+        "safety_enabled": false
+      },
+      "safety_vehicle_every_frame": {
+        "frames": 40,
+        "duration_s": 1.021801,
+        "loop_fps": 39.15,
+        "mean_frame_ms": 25.545,
+        "mean_person_inference_ms": 13.025,
+        "mean_vehicle_inference_ms": 11.95,
+        "mean_decision_latency_ms": 13.425,
+        "vehicle_model": "yolov8n.pt",
+        "vehicle_every_n_frames": 1,
+        "safety_enabled": true
+      },
+      "safety_vehicle_cadence": {
+        "frames": 40,
+        "duration_s": 0.795725,
+        "loop_fps": 50.27,
+        "mean_frame_ms": 19.893,
+        "mean_person_inference_ms": 13.675,
+        "mean_vehicle_inference_ms": 11.7,
+        "mean_decision_latency_ms": 13.675,
+        "vehicle_model": "yolov8n.pt",
+        "vehicle_every_n_frames": 2,
+        "safety_enabled": true
+      }
+    },
+    "cadence_speedup_vs_every_frame": 1.284,
+    "pose_only_fps": 75.43,
+    "note": "stub camera + dry-run link; excludes camera capture and board RTT"
+  },
+  "vlm": {
+    "model": "HuggingFaceTB/SmolVLM-256M-Instruct",
+    "device": "cuda",
+    "load_s": 7.016,
+    "first_call_total_s": 8.922,
+    "warm_infer_s": 1.503,
+    "text": "Screen shows two people crossing a road and a car on the opposite side.",
+    "warm_text": "Screen shows two people crossing a road and a car on the opposite side.",
+    "note": "async advisory only; never awaited by the crossing loop"
+  }
+}

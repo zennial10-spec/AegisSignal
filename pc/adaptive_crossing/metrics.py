@@ -18,6 +18,7 @@ circular.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,6 +90,14 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 4) if values else None
 
 
+def _nearest_percentile(values: list[float], fraction: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, math.ceil(fraction * len(ordered)) - 1))
+    return round(ordered[index], 2)
+
+
 def evaluate(
     path_or_events: str | list[dict],
     exit_tolerance_m: float = 0.5,
@@ -114,6 +123,49 @@ def evaluate(
     frames = int(end.get("frames", 0))
     frames_with_people = int(end.get("frames_with_people", 0))
 
+    safety_events = [e for e in events if e.get("t") == "safety"]
+    safety_counts: dict[str, int] = {}
+    for safety_event in safety_events:
+        kind = str(safety_event.get("kind", "unknown"))
+        safety_counts[kind] = safety_counts.get(kind, 0) + 1
+    # Also count safety_error events (logged as t="safety_error")
+    error_events = [e for e in events if e.get("t") == "safety_error"]
+    for error_event in error_events:
+        kind = str(error_event.get("kind", "unknown"))
+        safety_counts[kind] = safety_counts.get(kind, 0) + 1
+    end_safety = end.get("safety") if isinstance(end.get("safety"), dict) else {}
+    safety_summary = dict(end_safety)
+    safety_summary["counts"] = safety_counts or dict(end_safety.get("counts") or {})
+    safety_summary.setdefault("max_speed_kmh", None)
+    safety_summary.setdefault("night_frames", 0)
+    safety_summary.setdefault("vehicle_observations", 0)
+
+    # Traffic-calming statistics from the logged vehicle snapshots (~3 Hz), not
+    # from every frame. These are camera estimates; enforcement needs calibrated
+    # radar/lidar and human review.
+    vehicle_speeds: list[float] = []
+    vehicle_ids: set[int] = set()
+    for event in events:
+        if event.get("t") != "vehicles":
+            continue
+        for vehicle in event.get("vehicles") or []:
+            if vehicle.get("id") is not None:
+                vehicle_ids.add(int(vehicle["id"]))
+            speed = vehicle.get("v_kmh")
+            if speed is not None:
+                vehicle_speeds.append(float(speed))
+    safety_summary["vehicles_tracked"] = len(vehicle_ids)
+    safety_summary["speed_samples"] = len(vehicle_speeds)
+    safety_summary["mean_speed_kmh"] = _mean(vehicle_speeds)
+    safety_summary["p95_speed_kmh"] = _nearest_percentile(vehicle_speeds, 0.95)
+    limit = run.get("speed_limit_kmh")
+    tolerance = float(run.get("speed_tolerance_kmh") or 0.0)
+    if limit is not None and vehicle_speeds:
+        above = sum(1 for speed in vehicle_speeds if speed > float(limit) + tolerance)
+        safety_summary["overspeed_sample_share"] = round(above / len(vehicle_speeds), 4)
+    else:
+        safety_summary["overspeed_sample_share"] = None
+
     return {
         "log": None if isinstance(path_or_events, list) else str(path_or_events),
         "camera": run.get("camera"),
@@ -136,7 +188,15 @@ def evaluate(
         "max_response_s": round(max(responses), 4) if responses else None,
         "mean_lead_time_s": _mean([o.track_age_s for o in outcomes_list]),
         "mean_decision_latency_s": end.get("mean_decision_latency_s"),
+        "mean_person_inference_s": end.get("mean_person_inference_s"),
+        "mean_vehicle_inference_s": end.get("mean_vehicle_inference_s"),
+        "duration_s": end.get("duration_s"),
+        "fps": end.get("fps"),
+        "vlm": end.get("vlm") if isinstance(end.get("vlm"), dict) else {},
         "outcomes": [o.__dict__ for o in outcomes_list],
+        "safety_counts": safety_counts,
+        "safety_events": safety_events,
+        "safety": safety_summary,
     }
 
 
@@ -162,4 +222,9 @@ def format_summary(summary: dict) -> str:
         f"unnecessary {summary['unnecessary']}/{summary['granted']}"
         f"  rate {show(summary['unnecessary_rate'])}",
     ]
+    safety_counts = summary.get("safety_counts") or {}
+    if safety_counts or (summary.get("safety") or {}).get("events"):
+        max_speed = (summary.get("safety") or {}).get("max_speed_kmh")
+        counts_text = ", ".join(f"{k}={v}" for k, v in sorted(safety_counts.items())) or "none"
+        lines.append(f"safety     {counts_text}  max speed {show(max_speed, ' km/h')}")
     return "\n".join(lines)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .perception import KEYPOINT_CONF, PersonObservation
+from .perception import KEYPOINT_CONF, PersonObservation, VehicleObservation
 from .policy import Decision
 from .protocol import PhaseState
 from .zone import CrosswalkZone
@@ -29,6 +29,7 @@ RED = (70, 70, 235)
 AMBER = (60, 190, 245)
 WHITE = (240, 240, 240)
 GREY = (150, 150, 150)
+CYAN = (230, 210, 80)
 
 #: Colour per phase, for the banner.
 PHASE_COLOURS = {
@@ -40,13 +41,22 @@ PHASE_COLOURS = {
 }
 
 
-def _banner(image: np.ndarray, state: PhaseState | None, decision: Decision | None) -> None:
+def _banner(
+    image: np.ndarray,
+    state: PhaseState | None,
+    decision: Decision | None,
+    night: bool = False,
+    emergency: bool = False,
+) -> None:
     height, width = image.shape[:2]
     cv2.rectangle(image, (0, 0), (width, 46), (28, 28, 32), -1)
 
     if state is None:
         cv2.putText(image, "NO LINK - fixed timing", (12, 31), cv2.FONT_HERSHEY_SIMPLEX,
                     0.62, RED, 2, cv2.LINE_AA)
+        if night:
+            cv2.putText(image, "NIGHT", (width - 84, 31), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55, AMBER, 2, cv2.LINE_AA)
         return
 
     colour = PHASE_COLOURS.get(state.phase, WHITE)
@@ -61,6 +71,12 @@ def _banner(image: np.ndarray, state: PhaseState | None, decision: Decision | No
         detail += "  PC LINK LOST"
     cv2.putText(image, detail, (250, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.5, GREY, 1,
                 cv2.LINE_AA)
+    if night:
+        cv2.putText(image, "NIGHT", (width - 84, 31), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, AMBER, 2, cv2.LINE_AA)
+    if emergency:
+        cv2.putText(image, "EMERGENCY VEHICLE ALERT - advisory only, signal unchanged",
+                    (12, height - 34), cv2.FONT_HERSHEY_SIMPLEX, 0.5, RED, 2, cv2.LINE_AA)
 
     if decision is not None and decision.request:
         text = f"EXTEND +{decision.want_ms / 1000:.0f}s  {decision.reason}"
@@ -93,6 +109,10 @@ def annotate(
     zone: CrosswalkZone,
     state: PhaseState | None,
     decision: Decision | None = None,
+    vehicles: list[VehicleObservation] | None = None,
+    vehicle_speeds: dict[int, float] | None = None,
+    night: bool = False,
+    emergency: bool = False,
 ) -> np.ndarray:
     """Return an annotated copy; never mutates the frame being analysed."""
     canvas = image.copy()
@@ -120,7 +140,19 @@ def annotate(
         cv2.putText(canvas, label, (x1, max(y1 - 8, 60)), cv2.FONT_HERSHEY_SIMPLEX,
                     0.45, colour, 1, cv2.LINE_AA)
 
-    _banner(canvas, state, decision)
+    for vehicle in vehicles or ():
+        x1, y1, x2, y2 = (int(v) for v in vehicle.bbox)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), CYAN, 2)
+        fx, fy = (int(v) for v in vehicle.foot_xy)
+        cv2.circle(canvas, (fx, fy), 4, CYAN, -1)
+        label = f"#{vehicle.track_id} {vehicle.vehicle_class}"
+        speed = None if vehicle_speeds is None else vehicle_speeds.get(vehicle.track_id)
+        if speed is not None:
+            label += f" {speed * 3.6:.0f} km/h"
+        cv2.putText(canvas, label, (x1, max(y1 - 8, 60)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45, CYAN, 1, cv2.LINE_AA)
+
+    _banner(canvas, state, decision, night=night, emergency=emergency)
     return canvas
 
 

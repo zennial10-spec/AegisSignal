@@ -5,8 +5,11 @@
 ```
 ESP32-CAM                     PC                                  ESP32 signal controller
 camera ──MJPEG──▶ capture ─▶ perception ─▶ zone ─▶ policy ──ask──▶ cycle + clamps ──▶ lamps
-                                              └────▶ event log ──▶ metrics
-                                                           ◀──state────┘
+                                  │             └────▶ event log ──▶ metrics/report
+                                  │                                  ◀──state────┘
+                                  ├─▶ vehicle detect ─▶ safety monitor (advisory only)
+                                  ├─▶ luma/night ──────▶ earlier-ask margin only
+                                  └─▶ optional async VLM ─▶ review-only scene notes
 ```
 
 The camera and the signal controller are the **same physical board** in this
@@ -21,14 +24,16 @@ means the PC never grows a dependency on them being co-located.
 | `protocol.py` | The JSON contract. Both directions, one decoder. | nothing |
 | `policy.py` | `required_seconds` and `decide`. Pure functions. | `protocol` |
 | `zone.py` | Homography, polygon membership, speed estimation. | numpy |
-| `perception.py` | YOLOv8-pose detect + track, foot point from ankles. | ultralytics |
+| `perception.py` | YOLOv8-pose detect + track, foot point; optional COCO vehicle detector. | ultralytics |
+| `safety.py` | Advisory vehicle speed/conflict/incident/night/beacon monitor, evidence hashing/webhook. | zone, opencv |
+| `vlm.py` | Optional local VLM scene notes on a latest-frame-wins worker. | transformers (optional) |
 | `capture.py` | Frame sources: webcam, file, ESP32 MJPEG. | opencv |
 | `link.py` | Transports: serial, HTTP, dry-run simulator. | pyserial |
 | `controller.py` | The loop that joins it all, and the event log. | everything |
 | `metrics.py` | Turns a log into the three headline numbers. | `events` |
 | `replay.py` | Counterfactual policy sweep over recorded track snapshots. | `policy`, `metrics` |
 | `calibrate.py` | Four-corner calibration validation and scoped config write. | `zone`, `yaml` |
-| `overlay.py`, `dashboard.py` | Live annotated view, evidence chart, report, calibration wizard. | opencv, fastapi |
+| `overlay.py`, `dashboard.py` | Live annotated view, safety panel, evidence/report, calibration wizard. | opencv, fastapi |
 | `cli.py` | Entry points. | all |
 
 The dependency arrow only points one way: `policy` knows nothing about cameras, and
@@ -54,9 +59,11 @@ Where the 1.5 s of dead time between "person detected" and "signal extended" goe
 |---|---|---|
 | Camera exposure + JPEG encode | 60–120 ms | ESP32-CAM at 640×480 |
 | MJPEG over WiFi + decode | 50–150 ms | the reason a wired demo is nicer |
-| YOLOv8n-pose inference | 20–40 ms | GPU; ~150 ms on CPU at 640 px |
+| YOLOv8n-pose inference | 13.4 ms isolated / ~13 ms in loop | measured on RTX 4060; see `docs/performance.md` |
+| YOLOv8n vehicle inference | 11.3 ms isolated / ~12 ms in loop | optional advisory path, every Nth frame (N=2 default) |
 | Ground projection + policy | < 1 ms | trivial arithmetic |
-| UART request + firmware ack | 5–20 ms | 115200 baud, one short line |
+| Optional VLM scene note | ~1.5 s warm, ~7 s cached load | async only; never awaited by the decision loop |
+| UART request + firmware ack | 5–20 ms | 115200 baud, one short line; re-measure when board returns |
 
 Which is why the policy carries a `latency_budget_s` of 0.6 s rather than pretending
 the decision is instantaneous. Measure yours with:
@@ -65,8 +72,10 @@ the decision is instantaneous. Measure yours with:
 python -m adaptive_crossing replay runs/session-....jsonl
 ```
 
-`mean_decision_latency_s` is capture-to-decision; `mean_response_s` is
-decision-to-ack. Their sum is the honest end-to-end figure.
+`mean_decision_latency_s` is frame-processing-start-to-decision (after the source
+has returned a frame); `mean_response_s` is decision-to-ack. Add measured camera
+capture/decode time for the full live figure; the PC-only floor is quantified in
+`docs/performance.md`.
 
 ## Freshness
 

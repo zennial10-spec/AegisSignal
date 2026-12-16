@@ -33,6 +33,8 @@ class PolicyConfig:
     #: Ask this much earlier than the raw deadline: more room for a retry and for
     #: the pedestrian to react. Can only cause earlier (not fewer) extensions.
     early_margin_s: float = 0.0
+    #: Extra early-ask margin in low light / night mode (conservative; never later).
+    night_extra_margin_s: float = 1.0
     #: Requests are pointless this close to the deadline; the MCU refuses them too.
     min_request_lead_s: float = 1.5
     #: Hard ceiling per grant; mirrors the firmware cap.
@@ -144,6 +146,7 @@ def decide(
     pedestrians: list[Pedestrian],
     cfg: PolicyConfig,
     already_requested: frozenset[int] = frozenset(),
+    night: bool = False,
 ) -> Decision:
     """Decide whether to ask for an extension right now.
 
@@ -168,8 +171,13 @@ def decide(
         return Decision(False, 0, "no un-asked pedestrian still in the crossing")
 
     # The request must cover the worst-case pedestrian, including the pipeline's
-    # own latency and the early-ask margin, or it is not worth making.
-    lead_needed = cfg.latency_budget_s + cfg.early_margin_s
+    # own latency and the early-ask margin, or it is not worth making. At night
+    # the margin only grows, so the ask can happen earlier, never later.
+    lead_needed = (
+        cfg.latency_budget_s
+        + cfg.early_margin_s
+        + (cfg.night_extra_margin_s if night else 0.0)
+    )
     seed = {tid for tid, need in required.items() if need + lead_needed > remaining_s}
     if not seed:
         worst = max(required.items(), key=lambda kv: kv[1])

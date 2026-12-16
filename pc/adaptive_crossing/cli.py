@@ -25,6 +25,7 @@ from .controller import CrossingSession
 from .events import EventLog, read_events
 from .link import LinkError, make_link
 from .metrics import evaluate, format_summary
+from .safety import describe_safety_event
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -51,6 +52,8 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--speed-floor", type=float, default=None,
                      help="override the walking-speed floor (m/s)")
     run.add_argument("--want-ms", type=int, default=None, help="extension size (ms)")
+    run.add_argument("--vlm", action="store_true",
+                     help="enable optional async VLM scene notes (advisory only)")
 
     replay = sub.add_parser("replay", help="summarise a session log")
     replay.add_argument("log", help="path to a session JSONL log")
@@ -93,7 +96,11 @@ def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
     if args.want_ms is not None:
         policy = replace(policy, want_ms=args.want_ms)
 
-    return replace(cfg, camera=camera, link=link, policy=policy)
+    vlm = cfg.vlm
+    if getattr(args, "vlm", False):
+        vlm = replace(vlm, enabled=True)
+
+    return replace(cfg, camera=camera, link=link, policy=policy, vlm=vlm)
 
 
 def _open_link(cfg: Config):
@@ -127,6 +134,14 @@ def _status_provider(session: CrossingSession):
             "decision_latency_s": (
                 stats.decision_latencies_s[-1] if stats.decision_latencies_s else None
             ),
+            "night": bool(session.night),
+            "vehicles": len(session.last_vehicles),
+            "max_speed_kmh": None if session.safety is None else session.safety.max_speed_kmh,
+            "safety_counts": dict(stats.safety_counts),
+            "emergency": bool(
+                session.safety is not None and session.safety.emergency_active(now)
+            ),
+            "vlm": None if session.vlm is None else session.vlm.status(),
         }
 
     return status
@@ -160,6 +175,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         live.log_path = str(log_path) if log_path else None
         live.frame_width = cfg.camera.width
         live.frame_height = cfg.camera.height
+        live.speed_limit_kmh = cfg.safety.speed_limit_kmh
+        live.evidence_dir = str(Path(cfg.safety.evidence_dir).resolve())
         dashboard = DashboardServer(cfg.dashboard.host, cfg.dashboard.port, live)
         status = _status_provider(session)
         last_event = {"count": 0}
@@ -171,6 +188,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 session.zone,
                 payload["state"],
                 payload["decision"],
+                vehicles=payload.get("vehicles"),
+                vehicle_speeds=payload.get("vehicle_speeds"),
+                night=bool(payload.get("night")),
+                emergency=bool(payload.get("emergency")),
             )
             state = payload["state"]
             decision = payload["decision"]
@@ -184,12 +205,24 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "in_zone": len(payload["snapshots"]),
                 "request": bool(decision is not None and decision.request),
                 "want_ms": int(decision.want_ms) if decision is not None and decision.request else 0,
+                "night": bool(payload.get("night")),
             }
             live.publish(to_jpeg(image), status(), sample=sample)
 
             if decision is not None and decision.request and session.stats.requests > last_event["count"]:
                 last_event["count"] = session.stats.requests
                 live.note("ext", f"+{decision.want_ms / 1000:.0f}s  {decision.reason}")
+
+            for safety_event in payload.get("safety_events") or []:
+                live.record_safety(safety_event)
+                severity = safety_event.get("severity")
+                if safety_event.get("kind") in ("vlm_advisory", "vlm_error"):
+                    kind = "vlm"
+                elif severity == "critical":
+                    kind = "critical"
+                else:
+                    kind = "safety"
+                live.note(kind, describe_safety_event(safety_event))
 
         dashboard.start()
         print(f"dashboard: {dashboard.url}  (Ctrl-C to stop)")
@@ -217,6 +250,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"frames {stats.frames}  people {stats.frames_with_people}"
           f"  requests {stats.requests}  granted {stats.granted}"
           f"  added {stats.extensions_ms} ms")
+    if stats.safety_counts:
+        print(f"safety {stats.safety_counts}  max speed {stats.safety.get('max_speed_kmh')} km/h")
 
     if log_path and log_path.exists():
         print()
@@ -268,6 +303,14 @@ def cmd_check_config(args: argparse.Namespace) -> int:
     print(f"policy      floor {cfg.policy.walk_speed_floor_mps} m/s,"
           f" extension {cfg.policy.want_ms} ms, reaction {cfg.policy.reaction_s} s")
     print(f"crossing    {cfg.calibration.crossing_length_m} m long")
+    if cfg.safety.enabled:
+        print(f"safety      limit {cfg.safety.speed_limit_kmh:.0f} km/h,"
+              f" night < {cfg.safety.night_luma_threshold:.0f} luma,"
+              f" vehicle model {cfg.perception.vehicle_model or 'off'}"
+              f" every {cfg.perception.vehicle_every_n_frames} frame(s)")
+    else:
+        print("safety      disabled")
+    print(f"vlm         {'enabled' if cfg.vlm.enabled else 'off'} ({cfg.vlm.model})")
     centre = zone.centroid
     print(f"zone centre ({centre[0]:.0f}, {centre[1]:.0f}) px"
           f" -> {zone.forward_metres(*centre):.2f} m to far curb")

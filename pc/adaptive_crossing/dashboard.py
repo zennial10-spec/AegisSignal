@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -32,11 +33,14 @@ class LiveState:
         self._events: list[dict] = []
         self._history_limit = history
         self._samples: list[dict] = []
+        self._safety: list[dict] = []
         self._last_sample_at = -1e9
         self.config_path: str | None = None
         self.log_path: str | None = None
         self.frame_width = 640
         self.frame_height = 480
+        self.speed_limit_kmh: float | None = None
+        self.evidence_dir: str | None = None
         self._report_key: tuple | None = None
         self._report_cache: dict | None = None
 
@@ -58,6 +62,18 @@ class LiveState:
         with self._lock:
             self._events.append({"at": time.strftime("%H:%M:%S"), "kind": kind, "text": text})
             self._events = self._events[-40:]
+
+    def record_safety(self, event: dict) -> None:
+        """Keep the latest road-safety advisory events for the dashboard."""
+        item = dict(event)
+        item.setdefault("at", time.strftime("%H:%M:%S"))
+        with self._lock:
+            self._safety.append(item)
+            self._safety = self._safety[-100:]
+
+    def safety_events(self) -> list[dict]:
+        with self._lock:
+            return list(self._safety)
 
     def frame(self) -> bytes | None:
         with self._lock:
@@ -148,6 +164,27 @@ def build_app(state: LiveState):
     @app.get("/history")
     def history() -> JSONResponse:
         return JSONResponse(state.history())
+
+    @app.get("/safety")
+    def safety() -> JSONResponse:
+        return JSONResponse(
+            {
+                "advisory_only": True,
+                "speed_limit_kmh": state.speed_limit_kmh,
+                "events": state.safety_events(),
+            }
+        )
+
+    @app.get("/evidence/{name}")
+    def evidence(name: str) -> Response:
+        directory = state.evidence_dir
+        if not directory or not re.fullmatch(r"[A-Za-z0-9_.-]+\.jpg", name):
+            return Response(status_code=404)
+        root = Path(directory).resolve()
+        path = (root / name).resolve()
+        if path.parent != root or not path.is_file():
+            return Response(status_code=404)
+        return Response(content=path.read_bytes(), media_type="image/jpeg")
 
     @app.get("/snapshot.jpg")
     def snapshot() -> Response:
@@ -310,6 +347,36 @@ def _report_page_html(summary: dict) -> str:
             row("dry-run requests", summary.get("dry_run_requests")),
         ]
     )
+    safety = summary.get("safety") or {}
+    safety_rows = "".join(
+        row(f"safety {kind}", count)
+        for kind, count in sorted((safety.get("counts") or {}).items())
+    )
+    safety_rows += (
+        row("max vehicle speed", safety.get("max_speed_kmh"), " km/h")
+        + row("mean vehicle speed", safety.get("mean_speed_kmh"), " km/h")
+        + row("p95 vehicle speed", safety.get("p95_speed_kmh"), " km/h")
+        + row("vehicles tracked", safety.get("vehicles_tracked"))
+        + row("vehicle observations", safety.get("vehicle_observations"))
+        + row("speed samples above limit", safety.get("overspeed_sample_share"))
+        + row("night frames", safety.get("night_frames"))
+    )
+    safety_event_rows = "".join(
+        "<tr>"
+        + "<td>" + html.escape(str(e.get("wall", e.get("at", "")))) + "</td>"
+        + "<td>" + html.escape(str(e.get("kind", ""))) + "</td>"
+        + "<td>" + html.escape(str(e.get("severity", ""))) + "</td>"
+        + "<td>" + html.escape(str(e.get("message", ""))) + "</td>"
+        + "<td>"
+        + (
+            "<a href='/evidence/" + html.escape(str(e.get("evidence_file")), quote=True)
+            + "' target='_blank'>frame</a>"
+            if e.get("evidence_file")
+            else ""
+        )
+        + "</td></tr>"
+        for e in (summary.get("safety_events") or [])[-120:]
+    ) or "<tr><td colspan='5'>no safety events</td></tr>"
     outcome_rows = "".join(
         "<tr>"
         + "".join(
@@ -342,9 +409,15 @@ th {{ background:#1f1f26; color:#9a9aa8; }}
 &nbsp; <a href="/history.csv">download timeline CSV</a></p>
 <h1>Session metrics</h1>
 <table>{rows}</table>
+<h1>Road-safety advisory layer</h1>
+<p>Camera-based estimates; advisory only, never writes to the signal link.
+Evidence frames are local files with SHA-256 in the session log. No identity inference.</p>
+<table>{safety_rows}</table>
 <h1>Granted extensions</h1>
 <table><tr><th>id</th><th>cycle</th><th>phase</th><th>remaining s</th><th>granted ms</th>
 <th>response s</th><th>lead s</th><th>still crossing at original deadline</th></tr>{outcome_rows}</table>
+<h1>Safety events</h1>
+<table><tr><th>time</th><th>kind</th><th>severity</th><th>message</th><th>evidence</th></tr>{safety_event_rows}</table>
 <p>Definitions in <code>docs/metrics.md</code>. Counterfactual policy sweep:
 run <code>python eval/report.py runs/&lt;log&gt;.jsonl</code>.</p>
 </body></html>"""
@@ -372,6 +445,9 @@ PAGE = """<!doctype html>
   .ext { color: #ffc857; }
   .rej { color: #ff8a8a; }
   .ok  { color: #6ee7a8; }
+  .critical { color: #ff6b6b; font-weight: 600; }
+  .safety { color: #7dd3fc; }
+  .vlm { color: #c4b5fd; }
   .chartcard { margin-top: 16px; background:#1f1f26; border-radius:8px; padding:12px; }
   .chartcard canvas { width: 100%; height: 190px; display:block; }
   .legend { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; color:#9a9aa8; margin-bottom:6px; }
@@ -420,6 +496,14 @@ PAGE = """<!doctype html>
       <div class="row"><span class="k">unnecessary / granted</span><span class="v" id="ev-un">--</span></div>
     </div>
     <div class="card">
+      <div class="k" style="margin-bottom:6px">road safety (advisory only)</div>
+      <div class="row"><span class="k">night mode</span><span class="v" id="sf-night">--</span></div>
+      <div class="row"><span class="k">vehicles</span><span class="v" id="sf-veh">--</span></div>
+      <div class="row"><span class="k">max speed</span><span class="v" id="sf-speed">--</span></div>
+      <div class="row"><span class="k">emergency</span><span class="v" id="sf-emg">--</span></div>
+      <div class="row"><span class="k">alerts</span><span class="v" id="sf-alerts">--</span></div>
+    </div>
+    <div class="card">
       <div class="k" style="margin-bottom:6px">events</div>
       <div class="log" id="log"></div>
     </div>
@@ -427,6 +511,10 @@ PAGE = """<!doctype html>
 </main>
 <script>
 const el = (id) => document.getElementById(id);
+// Event text can include VLM output; never inject it as HTML.
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
 const PHASE_COLOURS = {
   VEH_GREEN: 'rgba(80,220,120,0.08)', VEH_YELLOW: 'rgba(255,200,87,0.12)',
   ALL_RED: 'rgba(255,107,107,0.12)', PED_GREEN: 'rgba(110,231,168,0.12)',
@@ -512,7 +600,7 @@ async function tick() {
       ? (s.decision_latency_s * 1000).toFixed(0) + ' ms' : '--';
     const log = await (await fetch('/events')).json();
     el('log').innerHTML = log.slice().reverse().map(e =>
-      `<div class="${e.kind}">${e.at} ${e.text}</div>`).join('');
+      `<div class="${escapeHtml(e.kind)}">${escapeHtml(e.at)} ${escapeHtml(e.text)}</div>`).join('');
     const hist = await (await fetch('/history')).json();
     drawChart(hist);
     const r = await (await fetch('/report.json')).json();
@@ -525,6 +613,16 @@ async function tick() {
         ? (r.unnecessary_rate * 100).toFixed(0) + '%' : '--';
       el('ev-un').textContent = (r.unnecessary ?? 0) + ' / ' + (r.granted ?? 0);
     }
+    el('sf-night').textContent = s.night ? 'ON' : 'day';
+    el('sf-night').style.color = s.night ? '#ffc857' : '#e8e8ec';
+    el('sf-veh').textContent = s.vehicles ?? 0;
+    el('sf-speed').textContent = s.max_speed_kmh != null
+      ? s.max_speed_kmh.toFixed(0) + ' km/h' : '--';
+    el('sf-emg').textContent = s.emergency ? 'POSSIBLE' : 'none';
+    el('sf-emg').style.color = s.emergency ? '#ff6b6b' : '#e8e8ec';
+    const sc = s.safety_counts || {};
+    const parts = Object.entries(sc).map(([k, v]) => k + ':' + v);
+    el('sf-alerts').textContent = parts.length ? parts.join(' ') : 'none';
   } catch (err) { /* transient fetch failure while the loop is busy */ }
 }
 setInterval(tick, 500);
