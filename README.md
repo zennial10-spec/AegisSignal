@@ -5,7 +5,8 @@ when somebody is not going to make it across in time — older adults, wheelchai
 users, people on crutches or with walking aids, or anyone whose observed walking
 speed says they will still be in the road when the phase expires.
 
-The prototype extension is **+7 seconds**, capped at two grants per pedestrian
+The extension is **up to +7 seconds per grant**, dynamically sized to the pedestrian's
+needed time (rounded up to 0.5 s, minimum 1 s), capped at two grants per pedestrian
 phase. The worst case is therefore +14 s, never "however long somebody is on the
 camera".
 
@@ -28,27 +29,40 @@ allowed near a pedestrian signal at all.
 
 | | Status |
 |---|---|
-| Decision policy | unit tested, 71 tests green |
+| Decision policy | unit tested: dynamic ask, early margin, latency budget, aid floors, group planning, hesitation, **100 tests green** |
 | Wire protocol (both directions) | round-trip tested; runs over serial and HTTP |
-| Crosswalk geometry + speed estimation | tested against a known 1.0 m/s walk |
+| Crosswalk geometry + speed estimation | tested against a known 1.0 m/s walk; calibration wizard validates 4-click homography |
 | Signal controller rules | grant, clamp, cap, hard-close and stale-cycle all tested |
-| Session loop + event log + metrics | end-to-end tested with a stub camera |
+| Session loop + event log + metrics | end-to-end tested with a stub camera; ACK loss recovered without duplicate grant; camera auto-reconnect |
 | Firmware + camera | **v0.2.0 built, flashed and verified on ESP32-CAM hardware**: live clamp checks 7/7 on v0.2 (`pc/tools/hw_check.py`), OV2640 MJPEG stream at 640×480, protocol API concurrent with the stream |
-| Transport failure handling | unit tested: HTTP/socket timeout → `LinkError`, session falls back to fixed timing; dropped MJPEG stream ends gracefully |
+| Transport failure handling | unit tested: HTTP/socket timeout and malformed reply → `LinkError`, session falls back to fixed timing; dropped MJPEG stream ends gracefully |
+| Fault-injection matrix | **13/13 checks** (`pc/tools/fault_check.py`), documented in `docs/safety.md` |
 | ESP32-CAM WiFi + HTTP | verified live: SoftAP `AdaptiveCrossing`, stream on `:80/stream`, protocol API on `:81` |
-| Camera / YOLOv8 stage | verified on the live ESP32-CAM MJPEG stream (pose inference ~15 ms/frame) |
-| Browser dashboard | verified live from the ESP32-camera feed (annotated skeleton, `/stream`, `/status`, `/events`) |
-| Frame labeler | written; not yet exercised on a real clip |
+| Camera / YOLOv8 stage | verified on the live ESP32-CAM MJPEG stream (pose inference ~15 ms/frame); optional aid detector hook wired |
+| Browser dashboard | live ESP32-CAM feed with skeleton overlay, evidence chart, session report/CSV, four-corner calibration wizard |
+| Counterfactual replay | `eval/report.py` replays logs under 12 policy variants, writes HTML/Markdown/JSON + plots |
+| Frame labeler + aid dataset | labeler written; `pc/tools/train_aids.py` prepares YOLO dataset / fine-tunes; not yet run on a real clip |
+| Assistive-device classes | policy + perception support per-class aid hints; fine-tune needs labelled clips (v0.3) |
 
 ## Quickstart (no hardware needed)
 
 ```bash
 cd pc
 pip install -r requirements.txt
-python -m pytest                       # 71 tests, ~0.5 s
+python -m pytest                       # 100 tests, ~1.7 s
 python -m adaptive_crossing check-config
 python -m adaptive_crossing run --transport dry_run --source webcam --dashboard
 ```
+
+With the live dashboard open:
+
+- `http://127.0.0.1:8000/calibrate` — click the four crosswalk corners, enter
+  tape-measured width and curb-to-curb length, validate and save to `config.yaml`
+  (restart the run to apply).
+- `http://127.0.0.1:8000/report` — session metrics, granted outcomes, CSV export.
+- `python eval/report.py runs/session-*.jsonl --out eval/report` — counterfactual
+  policy sweep plots + report from recorded logs.
+- `python pc/tools/fault_check.py` — offline fault-injection matrix (expect 13/13).
 
 `--transport dry_run` runs the entire vision and policy path and logs every decision
 **without sending anything to a signal**. This is the correct first run and the only
@@ -80,17 +94,27 @@ with the real device and tries every refusal rule against the firmware over UART
 For each tracked pedestrian whose foot point is inside the crosswalk polygon:
 
 ```
-required_seconds = (metres_still_to_walk - 0.5 m) / max(observed_speed, 0.6 m/s) + 1.0 s
+required_seconds = (metres_still_to_walk - 0.5 m) / max(observed_speed, floor) + 1.0 s
 ```
 
-Ask for an extension when `required_seconds + latency_budget > seconds_left_in_phase`.
+Ask for an extension when
+`required_seconds + latency_budget + early_margin > seconds_left_in_phase`. The
+grant size is dynamic: `ceil((required + latency_budget + early_margin - remaining) / 0.5 s)`
+clamped to `[min_want_ms, want_ms]`, so a pedestrian who barely misses gets a small
+extension and the firmware still caps the total at two grants / 7 s each.
 
 The speed floor is **0.6 m/s**, not the 1.2 m/s design speed used for sign timing.
 That is the accessibility floor: someone walking at 0.6 m/s is the person this
 project exists for, and planning at 1.2 m/s is exactly the assumption that leaves
 them in the road. A pedestrian measured slower than the floor is planned at the
 floor; a pedestrian with too few samples to estimate is *also* planned at the floor,
-which can only produce an unnecessary extension, never a missing one.
+which can only produce an unnecessary extension, never a missing one. When the
+optional aid detector provides a `mobility_hint`, the floor is lower for that class
+(cane/crutch/walker 0.45 m/s, wheelchair 0.5 m/s). Recent motion nearly stopped
+(hesitation) also falls back to the floor. Co-located pedestrians are planned as a
+group at the slowest member's pace, and each track's input state is tracked as
+approaching / crossing / cleared / left so a waiting bystander outside the polygon
+is never treated as crossing.
 
 The latency budget term is not decoration. Without it, a request that needs 0.9 s to
 travel through capture, inference and the UART arrives too late to be useful, and the
@@ -125,13 +149,39 @@ pc/adaptive_crossing/
   link.py                   serial, HTTP and dry-run transports
   controller.py             the session loop
   metrics.py                the three headline numbers
-  overlay.py  dashboard.py  live annotated view
+  replay.py                 counterfactual policy sweep over recorded track logs
+  calibrate.py              four-corner homography wizard + config.yaml writer
+  overlay.py  dashboard.py  live annotated view, evidence chart, wizard, report
   labeler.py                frame labelling -> YOLO .txt
-  cli.py                    run / replay / probe / check-config
+  cli.py                    run / replay / probe / check-config / label
 pc/tests/                   the test suite; no camera or board required
 pc/tools/hw_check.py        live check that the flashed firmware enforces its clamps
+pc/tools/fault_check.py     offline fault-injection matrix (13 checks)
+pc/tools/train_aids.py      prepare YOLO aid dataset + fine-tune assistive-device detector
+pc/tools/eval_detector.py   precision/recall on labelled frames (before/after fine-tune)
+eval/report.py              counterfactual report generator (HTML/MD/JSON/plots)
 docs/                       architecture, safety, metrics, wiring
 ```
+
+## What else was added for field use
+
+- **Calibration wizard** at `/calibrate` in the dashboard: four clicked corners +
+  width/length in metres, validates the homography and rewrites only the
+  `calibration:` block of `config.yaml`.
+- **Live evidence**: the dashboard chart plots remaining phase time against the
+  slowest pedestrian's required time, marks requests, shows coverage / mean response
+  / unnecessary rate for the session, and exports outcomes/timeline CSV.
+- **Reliability**: HTTP timeouts and malformed replies become `LinkError`; an ACK
+  lost after the firmware applied a grant is recovered from `state.grants` without a
+  duplicate request; a dropped ESP32 stream reconnects automatically; full failure
+  matrix is in `docs/safety.md`.
+- **Counterfactual study**: `eval/report.py` replays the same logged tracks under
+  alternative policy settings and plots the unnecessary-extension vs missed/insufficient
+  trade-off. This is how policy thresholds get justified for a report without
+  collecting a new clip for each variant.
+- **Mobility-aid path**: labeler classes `cane/crutch/wheelchair/walker`, dataset
+  preparation + fine-tune script, and perception/policy hooks (`perception.aid_model`)
+  are ready; the remaining work is recording and labelling real clips.
 
 ## Bounds, in one place
 
@@ -139,11 +189,12 @@ Quoting these in a report is easier than re-deriving them:
 
 | Quantity | Value |
 |---|---|
-| Extension per grant | 7 s |
+| Extension per grant (firmware clamp) | 7 s max dynamic ask |
 | Grants per pedestrian phase | 2 |
 | Maximum added delay per cycle | 14 s |
 | Refusal window before phase end | 1.5 s |
 | PC heartbeat timeout | 1.5 s |
+| Camera reconnect delay | `camera.reconnect_s` default 1.0 s |
 | State stream rate | 20 Hz |
 | Pedestrian phase, fixed time | 12 s green + 7 s clearance |
 
@@ -151,12 +202,16 @@ Quoting these in a report is easier than re-deriving them:
 
 1. **v0.2 — delivered.** ESP32-CAM serves MJPEG on `:80/stream` and the same JSON
    protocol over HTTP on `:81` from its own SoftAP, alongside the serial transport.
-2. **v0.3** — assistive-device classes (cane, crutch, wheelchair, walker). COCO has
-   none of them, so this needs the labeler and a small fine-tune; `Pedestrian`
-   already carries the `mobility_hint` field for it.
-3. **v0.4** — VLM second opinion on ambiguous tracks only, invoked at low frame rate
+2. **Evidence/reliability layer — delivered.** Calibration wizard, live evidence
+   chart + session report/CSV, counterfactual replay report, fault-injection matrix,
+   camera auto-reconnect, ACK-loss recovery, dynamic/earlier requests, group and
+   hesitation handling, mobility-aid integration hooks.
+3. **v0.3** — assistive-device classes (cane, crutch, wheelchair, walker). The
+   labeler, dataset prep (`pc/tools/train_aids.py`), perception hook and per-class
+   policy floors are in place; what remains is labelled clips and a fine-tune.
+4. **v0.4** — VLM second opinion on ambiguous tracks only, invoked at low frame rate
    and advisory-only, so it cannot affect timing directly.
-4. **Later** — multi-camera handoff, push-button demand, real controller integration.
+5. **Later** — multi-camera handoff, push-button demand, real controller integration.
 
 ## Hardware
 

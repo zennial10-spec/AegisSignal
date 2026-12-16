@@ -27,6 +27,8 @@ class CameraConfig:
     file: str | None = None
     width: int = 640
     height: int = 480
+    #: Delay before reopening a dropped ESP32 MJPEG stream (seconds).
+    reconnect_s: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,10 @@ class LinkConfig:
     #: Seconds of silence before we consider the firmware link dead.
     timeout_s: float = 1.5
     ping_interval_s: float = 0.5
+    #: Wait this long for an ack before deciding it was lost and asking to retry.
+    ack_timeout_s: float = 0.8
+    #: Total send attempts for one request id (safe: checked against state.grants).
+    max_request_attempts: int = 2
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,9 @@ class PerceptionConfig:
     #: auto | cpu | cuda:0
     device: str = "auto"
     imgsz: int = 640
+    #: Optional fine-tuned detection model with classes cane/crutch/wheelchair/walker.
+    aid_model: str | None = None
+    aid_conf: float = 0.35
 
 
 @dataclass(frozen=True)

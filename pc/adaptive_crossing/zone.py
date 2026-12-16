@@ -129,6 +129,25 @@ class SpeedEstimator:
             return None
         return float(np.median(speeds))
 
+    def hesitating(
+        self, track_id: int, now: float, window_s: float = 0.6, threshold_mps: float = 0.25
+    ) -> bool:
+        """True when net motion over the last fraction of a second is nearly zero.
+
+        Median segment speed can stay high while a pedestrian pauses (jittery
+        in-place steps look fast between frames); net displacement over a window
+        exposes the stop. The policy then plans at the conservative floor.
+        """
+        samples = [s for s in self._samples.get(track_id, ()) if s[0] >= now - window_s]
+        if len(samples) < 2:
+            return False
+        t0, x0, y0 = samples[0]
+        t1, x1, y1 = samples[-1]
+        dt = t1 - t0
+        if dt < 0.25:
+            return False
+        return float(np.hypot(x1 - x0, y1 - y0)) / dt < threshold_mps
+
     def forget(self, track_id: int) -> None:
         self._samples.pop(track_id, None)
 

@@ -26,7 +26,9 @@ means the PC never grows a dependency on them being co-located.
 | `link.py` | Transports: serial, HTTP, dry-run simulator. | pyserial |
 | `controller.py` | The loop that joins it all, and the event log. | everything |
 | `metrics.py` | Turns a log into the three headline numbers. | `events` |
-| `overlay.py`, `dashboard.py` | Live annotated view. | opencv, fastapi |
+| `replay.py` | Counterfactual policy sweep over recorded track snapshots. | `policy`, `metrics` |
+| `calibrate.py` | Four-corner calibration validation and scoped config write. | `zone`, `yaml` |
+| `overlay.py`, `dashboard.py` | Live annotated view, evidence chart, report, calibration wizard. | opencv, fastapi |
 | `cli.py` | Entry points. | all |
 
 The dependency arrow only points one way: `policy` knows nothing about cameras, and

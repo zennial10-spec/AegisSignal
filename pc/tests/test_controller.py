@@ -79,8 +79,36 @@ def test_slow_pedestrian_near_curb_triggers_one_request(tmp_path):
     session, stats, log_path = run_session(NEAR_CURB, tmp_path=tmp_path)
     assert stats.requests == 1
     assert stats.granted == 1
-    assert stats.extensions_ms == 7000
+    assert 0 < stats.extensions_ms <= 7000
     assert log_path.exists()
+
+
+def test_ack_loss_is_recovered_from_state_without_double_grant():
+    from adaptive_crossing.link import DryRunLink
+    from adaptive_crossing.protocol import Ack, Extend
+
+    class AckDroppingLink(DryRunLink):
+        def __init__(self, signal):
+            super().__init__(signal)
+            self.dropped = False
+
+        def send(self, message):
+            if isinstance(message, Extend):
+                # Apply on the simulated firmware but swallow the ack once.
+                self._acks.append(self.signal.extend(message))
+                if not self.dropped:
+                    self.dropped = True
+                    self._acks.clear()
+                return
+            super().send(message)
+
+    cfg = load()
+    link = AckDroppingLink(ped_phase_signal())
+    session = CrossingSession(cfg, link, StubSource(8), StubPerception(NEAR_CURB))
+    stats = session.run()
+    assert stats.requests == 1
+    assert stats.granted == 1
+    assert stats.extensions_ms > 0
 
 
 def test_request_is_not_repeated_every_frame(tmp_path):
@@ -130,6 +158,74 @@ def test_link_drop_falls_back_to_fixed_timing_and_keeps_running():
     )
     stats = session.run()
     assert stats.frames == 5
+
+
+def test_mobility_aid_hints_attach_to_the_overlapping_person():
+    from adaptive_crossing.perception import (
+        PersonObservation,
+        attach_mobility_hints,
+    )
+
+    person = PersonObservation(
+        track_id=1,
+        foot_xy=(100.0, 200.0),
+        confidence=0.9,
+        bbox=(80.0, 100.0, 120.0, 200.0),
+    )
+    # A cane box mostly inside the padded person bbox.
+    out = attach_mobility_hints(
+        [person],
+        [("cane", 0.85, (95.0, 130.0, 115.0, 195.0))],
+    )
+    assert out[0].mobility_hint == "cane"
+    # Unrelated aid box far away is not attached.
+    other = attach_mobility_hints(
+        [person],
+        [("walker", 0.9, (500.0, 500.0, 540.0, 590.0))],
+    )
+    assert other[0].mobility_hint is None
+    # Unknown aid class (or normalized class 0 person) is ignored by _aid_boxes;
+    # attach helper only tags known hints it is given.
+    assert attach_mobility_hints([person], [])[0].mobility_hint is None
+
+
+def test_dropped_camera_reconnects_without_ending_session(tmp_path, monkeypatch):
+    import adaptive_crossing.controller as controller_module
+    from adaptive_crossing.capture import FrameSource
+    from adaptive_crossing.capture import Frame as CaptureFrame
+
+    class DroppingSource(FrameSource):
+        name = "esp32"
+
+        def __init__(self, frames: int) -> None:
+            self.left = frames
+
+        def read(self):
+            if self.left <= 0:
+                return None
+            self.left -= 1
+            return CaptureFrame(1, np.zeros((480, 640, 3), dtype=np.uint8), 0.0)
+
+        def close(self) -> None:
+            pass
+
+    replacement = DroppingSource(3)
+    replacement.name = "stub"  # let the run finish once the replacement drains
+    monkeypatch.setattr(controller_module, "open_source", lambda camera: replacement)
+    cfg = load()
+    cfg = __import__("dataclasses").replace(
+        cfg, camera=__import__("dataclasses").replace(cfg.camera, source="esp32", reconnect_s=0.0)
+    )
+    log = EventLog(tmp_path / "reconnect.jsonl")
+    session = CrossingSession(
+        cfg, DryRunLink(ped_phase_signal()), DroppingSource(2), StubPerception(NEAR_CURB), log=log
+    )
+    stats = session.run()
+    # 2 frames from the dropped source, then 3 from the replacement; its drain ends
+    # the run because the replacement is not a live-camera source.
+    assert stats.frames == 5
+    text = (tmp_path / "reconnect.jsonl").read_text(encoding="utf-8")
+    assert '"t": "reconnect"' in text and '"t": "reconnected"' in text
 
 
 def test_no_state_means_no_request(tmp_path):

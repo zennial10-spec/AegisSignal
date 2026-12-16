@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field, replace
 
-from .capture import Frame, FrameSource
+from .capture import Frame, FrameSource, open_source
 from .config import Config
 from .events import EventLog
 from .link import Link, LinkError
@@ -91,12 +91,19 @@ class CrossingSession:
         self._last_ping = 0.0
         self._request_seq = 0
         self._sent_at: dict[str, float] = {}
+        self._pending: dict[str, dict] = {}
+        self._recovered: set[str] = set()
         self._asked: dict[int, set[int]] = {}
         self._first_seen: dict[int, float] = {}
         self._last_seen: dict[int, float] = {}
         self._logged_phase: tuple[int, str] | None = None
+        #: approaching | crossing | cleared | left, per track.
+        self._track_state: dict[int, str] = {}
+        self._last_forward: dict[int, float] = {}
         #: Pedestrians inside the crosswalk on the most recent frame; for the dashboard.
         self.last_in_zone = 0
+        self.last_decision: Decision | None = None
+        self.last_snapshots: list[dict] = []
 
     # -- firmware state -------------------------------------------------- #
 
@@ -116,6 +123,11 @@ class CrossingSession:
             elif isinstance(message, Ack):
                 sent_at = self._sent_at.pop(message.id, now)
                 rtt = now - sent_at
+                self._pending.pop(message.id, None)
+                if message.id in self._recovered:
+                    # Already accounted for from state.grants when the ack was late.
+                    self._recovered.discard(message.id)
+                    continue
                 self.stats.ack_rtts_s.append(rtt)
                 if message.ok:
                     self.stats.granted += 1
@@ -152,26 +164,55 @@ class CrossingSession:
         for obs in observations:
             self._first_seen.setdefault(obs.track_id, now)
             self._last_seen[obs.track_id] = now
-            if not self.zone.contains(*obs.foot_xy):
+            inside = self.zone.contains(*obs.foot_xy)
+            previous_state = self._track_state.get(obs.track_id, "approaching")
+            if inside:
+                new_state = "crossing"
+            elif previous_state == "crossing":
+                last_forward = self._last_forward.get(obs.track_id, 0.0)
+                new_state = "cleared" if last_forward <= 1.0 else "left"
+            elif previous_state in ("cleared", "left"):
+                new_state = previous_state
+            else:
+                new_state = "approaching"
+            if new_state != previous_state:
+                self._track_state[obs.track_id] = new_state
+                if self.log:
+                    self.log.write(
+                        "track_state",
+                        track_id=obs.track_id,
+                        previous=previous_state,
+                        state=new_state,
+                    )
+            if not inside:
                 continue
             ground = self.zone.ground_of(*obs.foot_xy)
             self.speeds.update(obs.track_id, now, ground)
             forward = self.zone.ground.forward_metres(ground)
+            self._last_forward[obs.track_id] = forward
             speed = self.speeds.speed(obs.track_id)
+            hesitating = self.speeds.hesitating(obs.track_id, now)
             pedestrians.append(
                 Pedestrian(
                     track_id=obs.track_id,
                     forward_m=forward,
                     speed_mps=speed,
                     confidence=obs.confidence,
+                    mobility_hint=obs.mobility_hint,
+                    lateral_m=ground[0],
+                    hesitating=hesitating,
                 )
             )
             snapshots.append(
                 {
                     "id": obs.track_id,
                     "fwd_m": round(forward, 3),
+                    "lateral_m": round(ground[0], 3),
                     "v_mps": None if speed is None else round(speed, 3),
                     "conf": round(obs.confidence, 3),
+                    "state": "crossing",
+                    "hesitating": hesitating,
+                    "hint": obs.mobility_hint,
                 }
             )
         return pedestrians, snapshots
@@ -182,6 +223,8 @@ class CrossingSession:
             self.speeds.forget(tid)
             self._first_seen.pop(tid, None)
             self._last_seen.pop(tid, None)
+            self._track_state.pop(tid, None)
+            self._last_forward.pop(tid, None)
 
     # -- decision --------------------------------------------------------- #
 
@@ -190,6 +233,71 @@ class CrossingSession:
             return Decision(False, 0, "no firmware state")
         asked = self._asked.setdefault(state.cycle, set())
         return decide(state, pedestrians, self.cfg.policy, frozenset(asked))
+
+    def _service_pending(self, state: PhaseState | None, now: float) -> None:
+        """Recover or retry requests whose ack has not arrived.
+
+        Before retrying, check the firmware's own ``grants`` counter: if it moved,
+        the request *was* applied and only the ack was lost, so resending would
+        burn a second grant. Retrying is therefore safe without firmware changes.
+        """
+        if not self._pending:
+            return
+        for request_id, pending in list(self._pending.items()):
+            if state is None:
+                if now - pending["sent_at"] > self.cfg.link.ack_timeout_s * 2:
+                    self._pending.pop(request_id, None)
+                continue
+            if state.cycle != pending["cycle"]:
+                self._pending.pop(request_id, None)
+                continue
+            if state.grants > pending["grants_at_send"]:
+                self._pending.pop(request_id, None)
+                self._recovered.add(request_id)
+                self.stats.granted += 1
+                self.stats.extensions_ms += pending["want_ms"]
+                if self.log:
+                    self.log.write(
+                        "recovered",
+                        id=request_id,
+                        cycle=pending["cycle"],
+                        granted_ms=pending["want_ms"],
+                        reason="ack lost; state grants advanced",
+                    )
+                continue
+            if now - pending["sent_at"] < self.cfg.link.ack_timeout_s:
+                continue
+            if pending["attempts"] >= self.cfg.link.max_request_attempts:
+                self._pending.pop(request_id, None)
+                if self.log:
+                    self.log.write(
+                        "request_failed",
+                        id=request_id,
+                        cycle=pending["cycle"],
+                        attempts=pending["attempts"],
+                    )
+                continue
+            if not state.is_pedestrian_phase or state.end_in_ms <= self.cfg.policy.min_request_lead_s * 1000.0:
+                self._pending.pop(request_id, None)
+                continue
+            pending["attempts"] += 1
+            pending["sent_at"] = time.monotonic()
+            self._sent_at[request_id] = pending["sent_at"]
+            if self.log:
+                self.log.write(
+                    "retry", id=request_id, cycle=pending["cycle"], attempt=pending["attempts"]
+                )
+            try:
+                self.link.send(
+                    Extend(
+                        id=request_id,
+                        cycle=pending["cycle"],
+                        want_ms=pending["want_ms"],
+                        reason=pending["reason"],
+                    )
+                )
+            except LinkError:
+                self._state = None
 
     def _log_phase_change(self, state: PhaseState) -> None:
         if self.log is None:
@@ -231,7 +339,9 @@ class CrossingSession:
             while max_frames is None or self.stats.frames < max_frames:
                 frame = self.source.read()
                 if frame is None:
-                    break
+                    if not self._reconnect_source():
+                        break
+                    continue
                 self._step(frame, on_frame)
         finally:
             self.source.close()
@@ -240,6 +350,37 @@ class CrossingSession:
                 self.log.write("end", **self.stats.summary())
                 self.log.close()
         return self.stats
+
+    def _reconnect_source(self) -> bool:
+        """Reopen a dropped live camera; files and stubs end the run normally.
+
+        For the ESP32 MJPEG stream a WiFi hiccup normally closes the socket; the
+        session keeps the signal link (HTTP polling recovers on its own) and waits
+        for the camera to answer again instead of exiting the demo.
+        """
+        camera = self.cfg.camera
+        if camera.source not in ("esp32", "webcam") or camera.reconnect_s < 0:
+            return False
+        if getattr(self.source, "name", None) != camera.source:
+            return False
+        delay = max(float(camera.reconnect_s), 0.05)
+        if self.log:
+            self.log.write("reconnect", camera=camera.source, delay_s=delay)
+        time.sleep(delay)
+        try:
+            replacement = open_source(camera)
+        except Exception as exc:  # camera still unreachable; retry next loop
+            if self.log:
+                self.log.write("reconnect_failed", camera=camera.source, error=str(exc))
+            return True
+        try:
+            self.source.close()
+        except Exception:
+            pass
+        self.source = replacement
+        if self.log:
+            self.log.write("reconnected", camera=camera.source)
+        return True
 
     def _step(self, frame: Frame, on_frame=None) -> None:
         frame_started = time.monotonic()
@@ -270,7 +411,11 @@ class CrossingSession:
                 self._state = None
 
         state = self.current_state(now)
+        self._service_pending(state, now)
+        state = self.current_state(now)
         decision = self._decide(state, pedestrians)
+        self.last_decision = decision
+        self.last_snapshots = snapshots
 
         if state is not None:
             self._log_phase_change(state)
@@ -328,6 +473,14 @@ class CrossingSession:
             return
 
         self._sent_at[request_id] = time.monotonic()
+        self._pending[request_id] = {
+            "cycle": state.cycle,
+            "sent_at": self._sent_at[request_id],
+            "want_ms": decision.want_ms,
+            "reason": decision.reason,
+            "attempts": 1,
+            "grants_at_send": state.grants,
+        }
         try:
             self.link.send(
                 Extend(

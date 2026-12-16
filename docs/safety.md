@@ -56,3 +56,29 @@ Honest list, for the report:
   The failure is "no extension", which is the safe direction, but it is a failure.
 - **No pedestrian push-button.** The cycle is free-running, so a pedestrian who
   arrives mid-cycle waits for the next one.
+
+## Fault-injection matrix
+
+Every fault below is exercised without hardware by `pc/tools/fault_check.py`
+(13/13 checks) or the pytest suite (100 tests). The firmware clamp rules are also
+tested against the real v0.2.0 board by `pc/tools/hw_check.py` (7/7).
+
+| Fault injected | Expected safe behaviour | Evidence |
+|---|---|---|
+| Malformed / truncated protocol line | Ignored by serial reader; malformed `/state` or `/extend` reply becomes `LinkError`, never a crash | `fault_check`, `test_http_link.py`, `test_protocol.py` |
+| Stale cycle request | Refused by firmware / simulator (`stale cycle`) | `hw_check` 7/7 + `fault_check` |
+| Oversized request (60 s) | Clamped to the 7 s per-grant cap | `hw_check` + `fault_check` |
+| More than 2 grants in one cycle | Third request refused (`grant cap reached`) | `hw_check` + `fault_check` |
+| Request inside last 1.5 s | Refused (`too close to phase end`) | `hw_check` + `fault_check` |
+| Request in vehicle phase | Refused (`not a pedestrian phase`) | `hw_check` + `fault_check` |
+| PC heartbeat silence | `pc_link` false after 1.5 s; firmware ignores requests; recovers on contact | `fault_check` on `SimulatedSignal`; firmware source logic |
+| HTTP / socket timeout | `LinkError`; controller drops state and runs on fixed timing; recovers next poll | `fault_check`, `test_http_link.py`, `test_controller.py` |
+| Link dead for whole session | Session completes; zero requests | `fault_check` |
+| ACK lost after firmware applied grant | `state.grants` advanced → outcome recovered from state, no duplicate request or grant | `test_controller.py`, `fault_check` |
+| Camera / MJPEG stream drops | Controller closes old source, logs reconnect, reopens after `camera.reconnect_s` and continues | `test_controller.py`, `fault_check`; `camera.reconnect_s: 1.0` default |
+| No firmware state | No speculative request; fixed timing | `test_controller.py`, `fault_check` |
+
+Not covered by automated tests: `millis()` rollover across 49.7 days (rollover-safe
+comparison is used in firmware; not practical to soak here), physical lamp failure,
+and UART noise on a physical unplug (serial timeout/reopen path exists in
+`SerialLink`, hardware check only exercises the connected state).

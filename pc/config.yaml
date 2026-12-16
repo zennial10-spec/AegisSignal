@@ -8,6 +8,7 @@ camera:
   file: null
   width: 640
   height: 480
+  reconnect_s: 1.0
 
 link:
   transport: dry_run      # dry_run | serial | http
@@ -16,6 +17,8 @@ link:
   esp32_base_url: http://192.168.4.1:81   # HTTP protocol API (port 81)
   timeout_s: 1.5
   ping_interval_s: 0.5
+  ack_timeout_s: 0.8
+  max_request_attempts: 2
 
 perception:
   model: yolov8n-pose.pt
@@ -23,6 +26,8 @@ perception:
   tracker: bytetrack.yaml
   device: auto
   imgsz: 640
+  aid_model: null          # fine-tuned cane/crutch/wheelchair/walker detector (v0.3)
+  aid_conf: 0.35
 
 # Calibration: four image points and the tape-measured metres they correspond to.
 # Replace these with your own rig's numbers before trusting any distance output.
@@ -36,10 +41,22 @@ policy:
   walk_speed_floor_mps: 0.6     # accessibility floor, not the 1.2 m/s design speed
   reaction_s: 1.0
   latency_budget_s: 0.6
+  early_margin_s: 1.0          # ask early enough to retry before the deadline
   min_request_lead_s: 1.5
-  want_ms: 7000                 # prototype extension size
+  want_ms: 7000                # ceiling per grant; actual ask is dynamic
+  min_want_ms: 1000
+  want_round_ms: 500
+  max_grants_per_cycle: 2
+  aid_speed_floor_mps: 0.45    # cane/crutch/walker; wheelchair 0.5
+  mobility_speed_floors_mps:
+    cane: 0.45
+    crutch: 0.45
+    walker: 0.45
+    wheelchair: 0.5
   min_speed_samples: 5
   exit_tolerance_m: 0.5
+  group_radius_m: 1.5
+  group_gap_forward_m: 2.0
 
 logging:
   dir: runs

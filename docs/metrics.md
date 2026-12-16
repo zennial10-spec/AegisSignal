@@ -78,6 +78,39 @@ extension looks necessary.
   policy failure this metric does not capture; check it by looking at whether any
   track was still in the zone at the extended deadline.
 
+## Counterfactual replay (policy design space)
+
+The recorded `tracks` snapshots are enough to rerun the deterministic policy with
+other thresholds, without a camera or board:
+
+```bash
+python eval/report.py runs/*.jsonl --out eval/report
+```
+
+This writes `report.json`, `report.md`, `report.html` and trade-off plots
+(`tradeoff.png`, `delay.png`). Each variant is replayed through the same clamps:
+at most `max_grants_per_cycle` grants per pedestrian phase, each at most `want_ms`,
+refused inside the last 1.5 s, only in pedestrian phases. Variants include the
+fixed-time baseline, current policy, speed floors 0.8/1.0/1.2 m/s, latency budgets
+0.3/0.9/1.2 s, early margins 0/1.5 s, one grant per cycle, and a fixed +7 s ask.
+
+Reported columns:
+
+- `phases_needing_extension` — phases where a recorded track still had more than
+  `exit_tolerance_m` left at the **unextended** deadline.
+- `missed_phases` — needed phases that received no extension past the nominal
+  deadline.
+- `unnecessary_rate` — share of grants after which nobody was still crossing at the
+  original deadline (same definition as the live metric).
+- `added_delay_s` — total extension milliseconds granted across the log.
+- `still_crossing_after_extension` — needed phases where a track was still in the
+  crossing at the extended simulated deadline (extension too small / asked too late).
+
+Limits of the replay: it observes tracks at the logged ~3 Hz snapshot rate, not
+every frame; it assumes the recorded phase segment continues while a simulated
+extension remains open; and it does not model link response latency. It is a design
+comparison, not a replacement for closed-loop logs.
+
 ## Reproducing a number
 
 ```bash

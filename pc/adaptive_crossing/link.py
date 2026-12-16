@@ -182,7 +182,10 @@ class HttpLink(Link):
             return  # polling is the heartbeat on this transport
         reply = self._post("/extend", message.encode())
         for line in reply.splitlines():
-            parsed = decode(line)
+            try:
+                parsed = decode(line)
+            except ValueError as exc:
+                raise LinkError(f"malformed /extend reply: {exc}") from exc
             if parsed is not None:
                 self._pending.append(parsed)
 
@@ -190,7 +193,12 @@ class HttpLink(Link):
         out, self._pending = self._pending, []
         body = self._get("/state")
         for line in body.splitlines():
-            parsed = decode(line)
+            try:
+                parsed = decode(line)
+            except ValueError as exc:
+                # A protocol-broken reply is a transport failure, not a reason to
+                # crash the vision loop: drop state and fall back to fixed timing.
+                raise LinkError(f"malformed /state reply: {exc}") from exc
             if isinstance(parsed, PhaseState):
                 # Deduplicate: the same phase snapshot may be returned twice.
                 if parsed.seq != self._last_seq:

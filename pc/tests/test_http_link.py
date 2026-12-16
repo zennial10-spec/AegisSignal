@@ -46,3 +46,17 @@ def test_esp32_stream_drop_returns_none(monkeypatch):
     source = capture.Esp32StreamSource("http://192.0.2.1/stream", timeout_s=0.1)
     assert source.read() is None
     source.close()
+
+
+def test_http_poll_malformed_state_reply_becomes_link_error():
+    link = HttpLink("http://192.0.2.1:81", timeout_s=0.1)
+    link._get = lambda path: '{"t":"state","seq":1}\n'  # type: ignore[assignment]
+    with pytest.raises(LinkError):
+        link.poll()
+
+
+def test_http_send_malformed_extend_reply_becomes_link_error():
+    link = HttpLink("http://192.0.2.1:81", timeout_s=0.1)
+    link._post = lambda path, body: '{"t":"ack","id":"1:0"}\n'  # type: ignore[assignment]
+    with pytest.raises(LinkError):
+        link.send(Extend(id="1:0", cycle=1, want_ms=1000))

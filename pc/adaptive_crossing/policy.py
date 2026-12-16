@@ -16,6 +16,7 @@ as a pedestrian who has not started walking yet, not as one who will take foreve
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from .protocol import PEDESTRIAN_PHASES, PhaseState
@@ -29,14 +30,37 @@ class PolicyConfig:
     reaction_s: float = 1.0
     #: Budget for capture -> inference -> request -> ack, so we never ask too late.
     latency_budget_s: float = 0.6
+    #: Ask this much earlier than the raw deadline: more room for a retry and for
+    #: the pedestrian to react. Can only cause earlier (not fewer) extensions.
+    early_margin_s: float = 0.0
     #: Requests are pointless this close to the deadline; the MCU refuses them too.
     min_request_lead_s: float = 1.5
-    #: Prototype extension size, as specified.
+    #: Hard ceiling per grant; mirrors the firmware cap.
     want_ms: int = 7000
+    #: Smallest grant worth asking for, and rounding step for dynamic requests.
+    min_want_ms: int = 1000
+    want_round_ms: int = 500
+    #: Mirrors the firmware's per-cycle grant cap; used by counterfactual replay.
+    max_grants_per_cycle: int = 2
+    #: Per-class speed floors when a mobility aid is detected. Conservative over the
+    #: generic floor: a cane/crutch/walker user is slower than the 0.6 m/s default.
+    aid_speed_floor_mps: float = 0.45
+    mobility_speed_floors_mps: dict[str, float] = field(
+        default_factory=lambda: {
+            "cane": 0.45,
+            "crutch": 0.45,
+            "walker": 0.45,
+            "wheelchair": 0.5,
+        }
+    )
     #: A speed estimate needs a few observations before we trust it.
     min_speed_samples: int = 5
     #: Distance considered "already out of the crossing" (m).
     exit_tolerance_m: float = 0.5
+    #: Co-located pedestrians are planned as a group: the slowest member sets the
+    #: pace, and everyone within this lateral/forward radius is marked at risk too.
+    group_radius_m: float = 1.5
+    group_gap_forward_m: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -49,8 +73,12 @@ class Pedestrian:
     #: Robust ground speed estimate (m/s), or None until enough samples exist.
     speed_mps: float | None
     confidence: float = 1.0
-    #: Reserved for later assistive-device classes (cane, crutch, wheelchair).
+    #: Detected assistive device: cane | crutch | wheelchair | walker (or None).
     mobility_hint: str | None = None
+    #: Lateral position across the crosswalk (metres), used to group companions.
+    lateral_m: float = 0.0
+    #: True when recent motion says the pedestrian has slowed/stopped in the road.
+    hesitating: bool = False
 
     @property
     def is_inside(self) -> bool:
@@ -78,15 +106,37 @@ def effective_speed(ped: Pedestrian, cfg: PolicyConfig) -> float:
     choice: it plans for a slow walker, which can only produce an unnecessary
     extension, never a missing one.
     """
-    if ped.speed_mps is None:
-        return cfg.walk_speed_floor_mps
-    return max(ped.speed_mps, cfg.walk_speed_floor_mps)
+    if ped.mobility_hint:
+        floor = cfg.mobility_speed_floors_mps.get(ped.mobility_hint, cfg.aid_speed_floor_mps)
+    else:
+        floor = cfg.walk_speed_floor_mps
+    if ped.hesitating or ped.speed_mps is None:
+        return floor
+    return max(ped.speed_mps, floor)
 
 
 def required_seconds(ped: Pedestrian, cfg: PolicyConfig) -> float:
     """Time this pedestrian needs to clear the crossing from where they are now."""
     distance = max(ped.forward_m - cfg.exit_tolerance_m, 0.0)
     return distance / effective_speed(ped, cfg) + cfg.reaction_s
+
+
+def _same_group(a: Pedestrian, b: Pedestrian, cfg: PolicyConfig) -> bool:
+    return (
+        abs(a.lateral_m - b.lateral_m) <= cfg.group_radius_m
+        and abs(a.forward_m - b.forward_m) <= cfg.group_gap_forward_m
+    )
+
+
+def _dynamic_want_ms(needed_s: float, cfg: PolicyConfig) -> int:
+    """Ask for what this pedestrian actually needs, rounded up, within the cap."""
+    cap = max(cfg.want_ms, 0)
+    if cap == 0:
+        return 0
+    step = max(cfg.want_round_ms, 1)
+    wanted = int(math.ceil(max(needed_s, 0.0) * 1000.0 / step) * step)
+    floor = min(cfg.min_want_ms, cap)
+    return max(floor, min(wanted, cap))
 
 
 def decide(
@@ -110,24 +160,18 @@ def decide(
     if remaining_s <= cfg.min_request_lead_s:
         return Decision(False, 0, f"only {remaining_s:.1f}s left, too late to ask")
 
-    required = {
-        ped.track_id: required_seconds(ped, cfg)
-        for ped in pedestrians
-        if ped.is_inside and ped.track_id not in already_requested
-    }
+    inside = [ped for ped in pedestrians if ped.is_inside]
+    by_id = {ped.track_id: ped for ped in inside}
+    candidates = [ped for ped in inside if ped.track_id not in already_requested]
+    required = {ped.track_id: required_seconds(ped, cfg) for ped in candidates}
     if not required:
         return Decision(False, 0, "no un-asked pedestrian still in the crossing")
 
     # The request must cover the worst-case pedestrian, including the pipeline's
-    # own latency, or it is not worth making.
-    at_risk = tuple(
-        sorted(
-            (tid for tid, need in required.items() if need + cfg.latency_budget_s > remaining_s),
-            key=lambda tid: required[tid],
-            reverse=True,
-        )
-    )
-    if not at_risk:
+    # own latency and the early-ask margin, or it is not worth making.
+    lead_needed = cfg.latency_budget_s + cfg.early_margin_s
+    seed = {tid for tid, need in required.items() if need + lead_needed > remaining_s}
+    if not seed:
         worst = max(required.items(), key=lambda kv: kv[1])
         return Decision(
             False,
@@ -136,12 +180,25 @@ def decide(
             required_s=required,
         )
 
+    # Planning for a group: if one member needs time, co-located companions are
+    # marked at risk too so the slowest member sets the pace for the group.
+    at_risk_ids = set(seed)
+    for tid in seed:
+        anchor = by_id[tid]
+        for other in inside:
+            if other.track_id not in already_requested and _same_group(anchor, other, cfg):
+                at_risk_ids.add(other.track_id)
+
+    at_risk = tuple(sorted(at_risk_ids, key=lambda tid: required[tid], reverse=True))
     worst_tid = at_risk[0]
-    want_ms = cfg.want_ms
+    worst_required = required[worst_tid]
+    needed_s = worst_required + lead_needed - remaining_s
+    want_ms = _dynamic_want_ms(needed_s, cfg)
     return Decision(
         True,
         want_ms,
-        f"track {worst_tid} needs {required[worst_tid]:.1f}s, {remaining_s:.1f}s left",
+        f"track {worst_tid} needs {worst_required:.1f}s, {remaining_s:.1f}s left"
+        f" -> +{want_ms / 1000:.1f}s",
         at_risk=at_risk,
         required_s=required,
     )

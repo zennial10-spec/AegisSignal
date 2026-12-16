@@ -102,3 +102,14 @@ def test_speed_estimator_tracks_are_independent():
     assert est.speed(2) == pytest.approx(2.0, abs=0.05)
     est.forget(1)
     assert est.speed(1) is None
+
+
+def test_hesitation_detects_a_pause_over_net_displacement():
+    est = SpeedEstimator(window_s=5.0, min_samples=3)
+    for i in range(10):
+        est.update(1, i * 0.2, (i * 0.2, 0.0))  # walking at 1 m/s
+    assert not est.hesitating(1, 1.8)
+    for i in range(10, 16):
+        # Jittery in-place footsteps: segment speeds stay high, net motion zero.
+        est.update(1, i * 0.2, (1.8 + 0.005 * (i % 2), 0.0))
+    assert est.hesitating(1, 3.0)

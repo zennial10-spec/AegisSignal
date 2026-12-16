@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import __version__
 from .capture import open_source
-from .config import Config, load
+from .config import DEFAULT_PATH, Config, load
 from .controller import CrossingSession
 from .events import EventLog, read_events
 from .link import LinkError, make_link
@@ -156,6 +156,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         from .overlay import annotate, to_jpeg
 
         live = LiveState()
+        live.config_path = str(args.config) if args.config else str(DEFAULT_PATH)
+        live.log_path = str(log_path) if log_path else None
+        live.frame_width = cfg.camera.width
+        live.frame_height = cfg.camera.height
         dashboard = DashboardServer(cfg.dashboard.host, cfg.dashboard.port, live)
         status = _status_provider(session)
         last_event = {"count": 0}
@@ -168,9 +172,21 @@ def cmd_run(args: argparse.Namespace) -> int:
                 payload["state"],
                 payload["decision"],
             )
-            live.publish(to_jpeg(image), status())
-
+            state = payload["state"]
             decision = payload["decision"]
+            sample = {
+                "phase": None if state is None else state.phase,
+                "cycle": None if state is None else state.cycle,
+                "end_in_s": None if state is None else round(state.end_in_s, 2),
+                "required_s": None
+                if decision is None or not decision.required_s
+                else round(decision.worst_required_s, 2),
+                "in_zone": len(payload["snapshots"]),
+                "request": bool(decision is not None and decision.request),
+                "want_ms": int(decision.want_ms) if decision is not None and decision.request else 0,
+            }
+            live.publish(to_jpeg(image), status(), sample=sample)
+
             if decision is not None and decision.request and session.stats.requests > last_event["count"]:
                 last_event["count"] = session.stats.requests
                 live.note("ext", f"+{decision.want_ms / 1000:.0f}s  {decision.reason}")

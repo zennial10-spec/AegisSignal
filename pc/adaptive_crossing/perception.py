@@ -13,7 +13,7 @@ estimate in the same direction. Ankles cost one extra check and remove that bias
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -36,10 +36,55 @@ class PersonObservation:
     keypoints: np.ndarray | None = None
     #: True when the foot point came from ankles rather than the bbox bottom.
     foot_from_pose: bool = False
+    #: Detected assistive device: cane | crutch | wheelchair | walker (or None).
+    mobility_hint: str | None = None
 
     @property
     def height_px(self) -> float:
         return self.bbox[3] - self.bbox[1]
+
+
+#: Assistive-device class names emitted by the aid detector (see pc/tools/train_aids.py).
+AID_CLASSES = ("cane", "crutch", "wheelchair", "walker")
+
+
+def attach_mobility_hints(
+    observations: list[PersonObservation],
+    aid_boxes: list[tuple[str, float, tuple[float, float, float, float]]],
+    min_overlap: float = 0.2,
+) -> list[PersonObservation]:
+    """Attach the best-overlapping aid class to each person observation.
+
+    ``aid_boxes`` is ``[(class_name, confidence, (x1, y1, x2, y2))]`` in pixels. An
+    aid box normally sits mostly inside the person's bbox (a white cane may extend
+    outside it), so overlap is scored as intersection / aid area and ties break on
+    confidence. A person with no overlapping aid keeps ``mobility_hint=None``.
+    """
+    if not aid_boxes:
+        return observations
+    out: list[PersonObservation] = []
+    for obs in observations:
+        px1, py1, px2, py2 = obs.bbox
+        # Expand the person slightly so a cane/crutch held out to the side still counts.
+        pad_x = 0.25 * max(px2 - px1, 1.0)
+        pad_y = 0.1 * max(py2 - py1, 1.0)
+        bx1, by1, bx2, by2 = px1 - pad_x, py1 - pad_y, px2 + pad_x, py2
+        best: tuple[float, float, str] | None = None
+        for name, conf, box in aid_boxes:
+            ax1, ay1, ax2, ay2 = box
+            aid_area = max((ax2 - ax1) * (ay2 - ay1), 1.0)
+            ix1, iy1 = max(bx1, ax1), max(by1, ay1)
+            ix2, iy2 = min(bx2, ax2), min(by2, ay2)
+            overlap = max(ix2 - ix1, 0.0) * max(iy2 - iy1, 0.0) / aid_area
+            if overlap >= min_overlap and (
+                best is None or (overlap, conf) > (best[0], best[1])
+            ):
+                best = (overlap, conf, name)
+        if best is not None:
+            out.append(replace(obs, mobility_hint=best[2]))
+        else:
+            out.append(obs)
+    return out
 
 
 def foot_point_from_keypoints(keypoints: np.ndarray | None) -> tuple[float, float] | None:
@@ -74,6 +119,7 @@ class Perception:
     def __init__(self, cfg: PerceptionConfig) -> None:
         self.cfg = cfg
         self._model = None
+        self._aid_model = None
 
     def _load(self):
         if self._model is None:
@@ -140,4 +186,43 @@ class Perception:
                     foot_from_pose=from_pose,
                 )
             )
+        if observations and self.cfg.aid_model:
+            observations = attach_mobility_hints(observations, self._aid_boxes(image))
         return observations
+
+    def _aid_boxes(self, image: np.ndarray) -> list[tuple[str, float, tuple[float, float, float, float]]]:
+        """Run the optional assistive-device detector and return known aid boxes."""
+        if self._aid_model is None:
+            from ultralytics import YOLO
+
+            self._aid_model = YOLO(self.cfg.aid_model)
+        results = self._aid_model.predict(
+            source=image,
+            conf=self.cfg.aid_conf,
+            device=self._device(),
+            verbose=False,
+        )
+        if not results:
+            return []
+        result = results[0]
+        boxes = result.boxes
+        if boxes is None or len(boxes) == 0:
+            return []
+        names = self._aid_model.names
+        out: list[tuple[str, float, tuple[float, float, float, float]]] = []
+        for box, conf, cls in zip(
+            boxes.xyxy.cpu().numpy(),
+            boxes.conf.cpu().numpy(),
+            boxes.cls.cpu().numpy().astype(int),
+        ):
+            name = names.get(int(cls), str(cls)) if isinstance(names, dict) else names[int(cls)]
+            name = str(name).lower()
+            if name in AID_CLASSES:
+                out.append(
+                    (
+                        name,
+                        float(conf),
+                        (float(box[0]), float(box[1]), float(box[2]), float(box[3])),
+                    )
+                )
+        return out
