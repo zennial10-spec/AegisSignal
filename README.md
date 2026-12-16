@@ -28,12 +28,13 @@ allowed near a pedestrian signal at all.
 
 | | Status |
 |---|---|
-| Decision policy | unit tested, 68 tests green |
+| Decision policy | unit tested, 71 tests green |
 | Wire protocol (both directions) | round-trip tested; runs over serial and HTTP |
 | Crosswalk geometry + speed estimation | tested against a known 1.0 m/s walk |
 | Signal controller rules | grant, clamp, cap, hard-close and stale-cycle all tested |
 | Session loop + event log + metrics | end-to-end tested with a stub camera |
-| Firmware + camera | **v0.2.0 built, flashed and verified on ESP32-CAM hardware**: live clamp checks 7/7 (`pc/tools/hw_check.py`), OV2640 MJPEG stream at 640×480, protocol API concurrent with the stream |
+| Firmware + camera | **v0.2.0 built, flashed and verified on ESP32-CAM hardware**: live clamp checks 7/7 on v0.2 (`pc/tools/hw_check.py`), OV2640 MJPEG stream at 640×480, protocol API concurrent with the stream |
+| Transport failure handling | unit tested: HTTP/socket timeout → `LinkError`, session falls back to fixed timing; dropped MJPEG stream ends gracefully |
 | ESP32-CAM WiFi + HTTP | verified live: SoftAP `AdaptiveCrossing`, stream on `:80/stream`, protocol API on `:81` |
 | Camera / YOLOv8 stage | verified on the live ESP32-CAM MJPEG stream (pose inference ~15 ms/frame) |
 | Browser dashboard | verified live from the ESP32-camera feed (annotated skeleton, `/stream`, `/status`, `/events`) |
@@ -44,7 +45,7 @@ allowed near a pedestrian signal at all.
 ```bash
 cd pc
 pip install -r requirements.txt
-python -m pytest                       # 68 tests, ~0.5 s
+python -m pytest                       # 71 tests, ~0.5 s
 python -m adaptive_crossing check-config
 python -m adaptive_crossing run --transport dry_run --source webcam --dashboard
 ```

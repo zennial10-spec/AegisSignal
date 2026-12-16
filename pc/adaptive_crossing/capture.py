@@ -12,6 +12,7 @@ to be wrong in.
 
 from __future__ import annotations
 
+import http.client
 import time
 import urllib.request
 from abc import ABC, abstractmethod
@@ -136,7 +137,10 @@ class Esp32StreamSource(FrameSource):
                 self._index += 1
                 return Frame(self._index, image, time.monotonic())
 
-            chunk = self._response.read(4096)
+            try:
+                chunk = self._response.read(4096)
+            except (OSError, http.client.HTTPException):
+                return None  # camera hotspot dropped or stalled: end gracefully
             if not chunk:
                 return None
             self._buffer += chunk

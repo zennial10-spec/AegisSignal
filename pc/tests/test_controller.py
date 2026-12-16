@@ -14,7 +14,7 @@ import pytest
 from adaptive_crossing.config import Config, load
 from adaptive_crossing.controller import CrossingSession
 from adaptive_crossing.events import EventLog
-from adaptive_crossing.link import DryRunLink, SimulatedSignal
+from adaptive_crossing.link import DryRunLink, LinkError, SimulatedSignal
 from adaptive_crossing.metrics import evaluate
 from adaptive_crossing.perception import PersonObservation
 
@@ -110,6 +110,26 @@ def test_session_log_records_phase_and_tracks(tmp_path):
     assert summary["frames"] == 6
     assert summary["frames_with_people"] == 6
     assert summary["detection_coverage"] == pytest.approx(1.0)
+
+
+def test_link_drop_falls_back_to_fixed_timing_and_keeps_running():
+    class FlakyLink(DryRunLink):
+        def __init__(self, signal):
+            super().__init__(signal)
+            self.calls = 0
+
+        def poll(self):
+            self.calls += 1
+            if self.calls == 2:
+                raise LinkError("wifi hiccup")
+            return super().poll()
+
+    cfg = load()
+    session = CrossingSession(
+        cfg, FlakyLink(ped_phase_signal()), StubSource(5), StubPerception(NEAR_CURB)
+    )
+    stats = session.run()
+    assert stats.frames == 5
 
 
 def test_no_state_means_no_request(tmp_path):

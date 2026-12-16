@@ -14,6 +14,7 @@ Absolute phase deadlines live on the MCU. Nothing here is allowed to invent one.
 
 from __future__ import annotations
 
+import http.client
 import json
 import queue
 import threading
@@ -158,7 +159,10 @@ class HttpLink(Link):
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 return response.read().decode("utf-8", errors="replace")
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            # Socket timeouts and reset connections surface as TimeoutError/OSError,
+            # not URLError. Every transport failure must look like LinkError so the
+            # controller can fall back to fixed timing instead of dying mid-run.
             raise LinkError(f"GET {path} failed: {exc}") from exc
 
     def _post(self, path: str, body: dict) -> str:
@@ -170,7 +174,7 @@ class HttpLink(Link):
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 return response.read().decode("utf-8", errors="replace")
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             raise LinkError(f"POST {path} failed: {exc}") from exc
 
     def send(self, message: Ping | Extend) -> None:
