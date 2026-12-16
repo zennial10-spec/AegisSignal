@@ -59,7 +59,35 @@ constexpr uint8_t LED_ON = HIGH;
 constexpr uint8_t LED_OFF = LOW;
 
 // --------------------------------------------------------------------------- //
+// WiFi + camera (v0.2)
+// --------------------------------------------------------------------------- //
+// The ESP32-CAM runs its own SoftAP: no router or credentials needed. The PC
+// joins "AdaptiveCrossing" (password below) and reaches the camera + protocol at
+// http://192.168.4.1, which is the default in pc/config.yaml.
+constexpr char WIFI_AP_SSID[] = "AdaptiveCrossing";
+constexpr char WIFI_AP_PASSWORD[] = "crosswalk1234";
+
+// Standard AI-Thinker ESP32-CAM camera wiring. None of these overlap the five
+// lamp pins above (12, 13, 14, 15, 2), so the lamps and camera can run together.
+constexpr int CAM_PIN_PWDN = 32;
+constexpr int CAM_PIN_RESET = -1;
+constexpr int CAM_PIN_XCLK = 0;
+constexpr int CAM_PIN_SIOD = 26;
+constexpr int CAM_PIN_SIOC = 27;
+constexpr int CAM_PIN_D7 = 35;
+constexpr int CAM_PIN_D6 = 34;
+constexpr int CAM_PIN_D5 = 39;
+constexpr int CAM_PIN_D4 = 36;
+constexpr int CAM_PIN_D3 = 21;
+constexpr int CAM_PIN_D2 = 19;
+constexpr int CAM_PIN_D1 = 18;
+constexpr int CAM_PIN_D0 = 5;
+constexpr int CAM_PIN_VSYNC = 25;
+constexpr int CAM_PIN_HREF = 23;
+constexpr int CAM_PIN_PCLK = 22;
+
+// --------------------------------------------------------------------------- //
 // Firmware identity
 // --------------------------------------------------------------------------- //
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 #define PROTO_VERSION 1

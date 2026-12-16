@@ -42,7 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--file", default=None, help="video file when --source file")
     run.add_argument("--transport", choices=["dry_run", "serial", "http"], default=None)
     run.add_argument("--port", default=None, help="serial port, e.g. COM3")
-    run.add_argument("--url", default=None, help="ESP32 base URL for --transport http")
+    run.add_argument("--url", default=None, help="ESP32 protocol base URL for --transport http (camera stream URL stays camera.esp32_url)")
     run.add_argument("--frames", type=int, default=None, help="stop after N frames")
     run.add_argument("--dry-run", action="store_true",
                      help="decide and log but never send an extension request")
@@ -85,7 +85,7 @@ def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
     if getattr(args, "port", None):
         link = replace(link, serial_port=args.port)
     if getattr(args, "url", None):
-        link = replace(link, esp32_base_url=args.url, esp32_url=args.url.rstrip("/") + "/stream")
+        link = replace(link, esp32_base_url=args.url.rstrip("/"))
 
     policy = cfg.policy
     if args.speed_floor is not None:

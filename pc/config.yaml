@@ -13,7 +13,7 @@ link:
   transport: dry_run      # dry_run | serial | http
   serial_port: COM3
   baud: 115200
-  esp32_base_url: http://192.168.4.1
+  esp32_base_url: http://192.168.4.1:81   # HTTP protocol API (port 81)
   timeout_s: 1.5
   ping_interval_s: 0.5
 

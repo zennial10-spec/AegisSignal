@@ -28,14 +28,15 @@ allowed near a pedestrian signal at all.
 
 | | Status |
 |---|---|
-| Decision policy | unit tested, 63 tests green |
-| Wire protocol (both directions) | round-trip tested, survives boot-ROM chatter |
+| Decision policy | unit tested, 68 tests green |
+| Wire protocol (both directions) | round-trip tested; runs over serial and HTTP |
 | Crosswalk geometry + speed estimation | tested against a known 1.0 m/s walk |
 | Signal controller rules | grant, clamp, cap, hard-close and stale-cycle all tested |
 | Session loop + event log + metrics | end-to-end tested with a stub camera |
-| Firmware | **built, flashed and verified on ESP32-CAM hardware**: 7/7 live clamp checks (`pc/tools/hw_check.py` — stale cycle, +7 s grant, 2-grant cap, oversized clamp, vehicle-phase refusal) |
-| Camera / YOLOv8 stage | written; inference verified on a synthetic frame, needs live footage |
-| Browser dashboard | verified live against the board (annotated `/stream`, `/status`, `/events`) |
+| Firmware + camera | **v0.2.0 built, flashed and verified on ESP32-CAM hardware**: live clamp checks 7/7 (`pc/tools/hw_check.py`), OV2640 MJPEG stream at 640×480, protocol API concurrent with the stream |
+| ESP32-CAM WiFi + HTTP | verified live: SoftAP `AdaptiveCrossing`, stream on `:80/stream`, protocol API on `:81` |
+| Camera / YOLOv8 stage | verified on the live ESP32-CAM MJPEG stream (pose inference ~15 ms/frame) |
+| Browser dashboard | verified live from the ESP32-camera feed (annotated skeleton, `/stream`, `/status`, `/events`) |
 | Frame labeler | written; not yet exercised on a real clip |
 
 ## Quickstart (no hardware needed)
@@ -43,7 +44,7 @@ allowed near a pedestrian signal at all.
 ```bash
 cd pc
 pip install -r requirements.txt
-python -m pytest                       # 63 tests, ~0.5 s
+python -m pytest                       # 68 tests, ~0.5 s
 python -m adaptive_crossing check-config
 python -m adaptive_crossing run --transport dry_run --source webcam --dashboard
 ```
@@ -57,11 +58,21 @@ Then, with the board wired and flashed:
 ```bash
 python -m adaptive_crossing probe --port COM3              # watch the firmware talk
 python tools/hw_check.py --port COM3                       # live clamp proof: expect 7/7
-python -m adaptive_crossing run --transport serial --source esp32 --dashboard
+python -m adaptive_crossing run --transport serial --source webcam --dashboard
 ```
 
-The board owns timing and clamping; `hw_check.py` replaces the simulator with the
-real device and tries every refusal rule against the firmware over UART.
+To run **through the ESP32-CAM camera** (v0.2.0), join the ESP32's WiFi hotspot
+`AdaptiveCrossing` (password `crosswalk1234`) and:
+
+```bash
+python -m adaptive_crossing run --transport http --source esp32 --dashboard
+```
+
+The camera streams MJPEG at `http://192.168.4.1/stream`; the same protocol runs over
+HTTP at `http://192.168.4.1:81` (`/health`, `/state`, `/extend`). Stream and API are
+separate HTTP server instances so watching the camera never blocks an extension
+request. The board owns timing and clamping; `hw_check.py` replaces the simulator
+with the real device and tries every refusal rule against the firmware over UART.
 
 ## How the decision is made
 
@@ -137,9 +148,8 @@ Quoting these in a report is easier than re-deriving them:
 
 ## Roadmap
 
-1. **v0.2** — ESP32-CAM WiFi: MJPEG streaming plus the same protocol over HTTP.
-   The firmware already funnels every command through one handler, so this is
-   additive.
+1. **v0.2 — delivered.** ESP32-CAM serves MJPEG on `:80/stream` and the same JSON
+   protocol over HTTP on `:81` from its own SoftAP, alongside the serial transport.
 2. **v0.3** — assistive-device classes (cane, crutch, wheelchair, walker). COCO has
    none of them, so this needs the labeler and a small fine-tune; `Pedestrian`
    already carries the `mobility_hint` field for it.

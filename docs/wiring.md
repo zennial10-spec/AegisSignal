@@ -125,10 +125,38 @@ plausible; a negative or absurd number means two corners are swapped.
 **Calibrate for the foot point, not the head.** The system projects ankles onto the
 road; tape the corners where feet go, not where a person's silhouette appears.
 
-## 5. Camera
+## 5. Camera, WiFi and the two HTTP ports
 
-The camera is not required for the signal controller to work. When the WiFi milestone
-lands, the stream endpoint will be `http://<camera-ip>/stream` and
-`camera.esp32_url` in `config.yaml` points at it. Use a phone hotspot for demos:
-campus networks often enable client isolation, which silently prevents the PC from
-reaching the camera.
+The ESP32-CAM runs its own WiFi SoftAP: SSID `AdaptiveCrossing`, password
+`crosswalk1234`, address `192.168.4.1`. No router is needed, and the laptop's
+internet connection is untouched once it rejoins its own network.
+
+| Endpoint | Purpose |
+|---|---|
+| `http://192.168.4.1/stream` (port 80) | OV2640 MJPEG stream, 640×480 VGA, for `--source esp32` |
+| `http://192.168.4.1:81/health` | liveness, firmware version, also marks the PC alive |
+| `http://192.168.4.1:81/state` | one JSON state line; polling is the heartbeat |
+| `http://192.168.4.1:81/extend` | `POST` one extension request, returns one ack |
+
+The stream and the protocol API are **two separate `esp_http_server` instances** on
+purpose. `esp_http_server` runs one handler at a time per instance, and the MJPEG
+handler loops for as long as the viewer is connected; on a single server an open
+`/stream` starves `/state` and `/extend`. On this board that is the difference
+between "the dashboard works" and "the PC can never ask while watching".
+
+Run the full rig from the ESP32 camera:
+
+```bash
+python -m adaptive_crossing run --transport http --source esp32 --dashboard
+```
+
+`pc/config.yaml` already points `camera.esp32_url` at `:80/stream` and
+`link.esp32_base_url` at `:81`. `--url` overrides only the protocol base URL; the
+camera stream URL stays `camera.esp32_url`.
+
+Camera status is printed on UART0 at boot (`# camera ready (VGA+PSRAM, PSRAM)` and
+`# http ready ...`). If the camera fails to initialise the signal controller and
+serial link still run; the stream is the only thing missing. WiFi TX bursts draw
+more current than the serial link — if the board browns out while streaming, power
+it from a sturdier 5 V supply (the 5V pin) rather than the adapter alone. The board
+has no power LED, so verify the 3V3 pin still reads ~3.3 V under load.

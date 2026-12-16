@@ -1,8 +1,9 @@
 # Firmware — ESP32-CAM signal controller
 
-Firmware 0.1.0. Runs a fixed-time cycle, drives five lamps, and honours bounded
-extension requests from the PC over UART0. No WiFi yet — that is v0.2, and it slots
-in beside `handleLine()` without touching the controller.
+Firmware 0.2.0. Runs a fixed-time cycle, drives five lamps, and honours bounded
+extension requests from the PC. The same newline-delimited JSON protocol is carried
+over **UART0** (USB-TTL adapter) and **HTTP** on the ESP32's own WiFi hotspot.
+It also serves the OV2640 camera as MJPEG for the PC vision stack.
 
 ## Build and flash
 
@@ -36,14 +37,36 @@ deadline, and cannot act once its heartbeat stops.
 | PC heartbeat timeout | 1500 ms | `config.h` |
 | State stream | 20 Hz | `config.h` |
 
+## WiFi + camera + HTTP
+
+The ESP32 raises its own SoftAP (`AdaptiveCrossing` / `crosswalk1234`, IP
+`192.168.4.1`). Two `esp_http_server` instances are required:
+
+| Endpoint | Port | Purpose |
+|---|---|---|
+| `GET /stream` | 80 | MJPEG camera stream (640×480 VGA in PSRAM) |
+| `GET /health` | 81 | liveness / fw version, marks PC alive |
+| `GET /state` | 81 | one state JSON line; polling is the heartbeat |
+| `POST /extend` | 81 | one extend JSON body → one ack JSON line |
+
+The stream handler loops for the life of the viewer. `esp_http_server` handles one
+request per instance at a time, so keeping the stream on its own instance prevents
+an open `/stream` from starving `/state` and `/extend` — that is what lets the PC ask
+for an extension while it is watching the camera.
+
+The signal controller is shared between the Arduino loop task and the HTTP server
+task, so every read-modify-write of controller state is guarded by a FreeRTOS mutex
+(`ctrl_lock`). Responses are built while locked and sent after unlocking; no network
+or serial write ever happens inside the lock. Serial and HTTP both work at once.
+
 ## Protocol
 
-Newline-delimited JSON at 115200 baud. Both directions, one line per message.
+Newline-delimited JSON at 115200 baud on UART0; the same JSON objects as HTTP bodies.
 
 **From the firmware**
 
 ```json
-{"t":"hello","fw":"0.1.0","proto":1,"limits":{"max_grants":2,"want_ms_cap":7000,"min_close_ms":1500}}
+{"t":"hello","fw":"0.2.0","proto":1,"limits":{"max_grants":2,"want_ms_cap":7000,"min_close_ms":1500}}
 {"t":"state","seq":812,"cycle":44,"phase":"PED_CLEARANCE","phase_ms":14000,
  "elapsed_ms":5200,"end_in_ms":8800,"ext_ms":7000,"grants":1,"pc_link":true}
 {"t":"ack","id":"44:1","ok":true,"granted_ms":7000,"end_in_ms":8800,"reason":"granted"}
@@ -58,7 +81,7 @@ Newline-delimited JSON at 115200 baud. Both directions, one line per message.
 
 `ok:false` is a normal outcome, not an error. Reasons: `stale cycle`,
 `not a pedestrian phase`, `grant cap reached`, `too close to phase end`,
-`empty request`.
+`empty request`, `invalid json`.
 
 ## Rejection rules, in order
 

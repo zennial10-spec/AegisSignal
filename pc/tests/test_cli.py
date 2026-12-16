@@ -53,3 +53,20 @@ def test_probe_returns_nonzero_when_silent(monkeypatch):
 def test_check_config_runs(capsys):
     assert cli.main(["check-config"]) == 0
     assert "calibration self-check OK" in capsys.readouterr().out
+
+
+def test_url_override_sets_link_base_only():
+    # The ESP32 serves the MJPEG stream on port 80 and the protocol API on port 81,
+    # so a single --url must not be reused to derive the stream URL.
+    args = cli._build_parser().parse_args(
+        ["run", "--source", "esp32", "--transport", "http", "--url", "http://192.168.4.1:81/"]
+    )
+    cfg = cli._apply_overrides(cli.load(None), args)
+    assert cfg.link.esp32_base_url == "http://192.168.4.1:81"
+    assert cfg.camera.esp32_url == "http://192.168.4.1/stream"
+
+
+def test_default_config_targets_esp32_stream_and_api_ports():
+    cfg = cli.load(None)
+    assert cfg.camera.esp32_url == "http://192.168.4.1/stream"
+    assert cfg.link.esp32_base_url == "http://192.168.4.1:81"
