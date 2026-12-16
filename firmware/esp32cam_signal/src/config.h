@@ -38,9 +38,8 @@ constexpr uint32_t SERIAL_BAUD = 115200;
 // LED pins (ESP32-CAM AI-Thinker)
 // --------------------------------------------------------------------------- //
 // The camera occupies most pins, so the five lamps share the SD-card pins, which
-// are free when no card is fitted:
-//   12 (SD DAT2, strapping MTDI)  13 (SD DAT3)  14 (SD CLK)  15 (SD CMD, MTDO)
-//   2  (SD DAT0)
+// are free when no card is fitted. On the 2x8 side header these are the bottom-row
+// GPIOs I012, I013, I015, I014, I02.
 // Boot-time caveat: each lamp is an LED + resistor to GND, so GPIO15 reads LOW at
 // boot, which suppresses the ROM boot banner on UART0. That is cosmetic — the app
 // and the bootloader both still run, and esptool still sees the chip. GPIO12 LOW at

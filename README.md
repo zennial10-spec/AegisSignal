@@ -28,21 +28,22 @@ allowed near a pedestrian signal at all.
 
 | | Status |
 |---|---|
-| Decision policy | unit tested, 60 tests green |
+| Decision policy | unit tested, 63 tests green |
 | Wire protocol (both directions) | round-trip tested, survives boot-ROM chatter |
 | Crosswalk geometry + speed estimation | tested against a known 1.0 m/s walk |
 | Signal controller rules | grant, clamp, cap, hard-close and stale-cycle all tested |
 | Session loop + event log + metrics | end-to-end tested with a stub camera |
-| Firmware | compiles; **not yet run on hardware** — the board is not responding on COM3 |
-| Camera / YOLOv8 stage | written; needs `ultralytics` installed and footage |
-| Browser dashboard, frame labeler | written; not yet exercised on a live camera |
+| Firmware | **built, flashed and verified on ESP32-CAM hardware**: 7/7 live clamp checks (`pc/tools/hw_check.py` — stale cycle, +7 s grant, 2-grant cap, oversized clamp, vehicle-phase refusal) |
+| Camera / YOLOv8 stage | written; inference verified on a synthetic frame, needs live footage |
+| Browser dashboard | verified live against the board (annotated `/stream`, `/status`, `/events`) |
+| Frame labeler | written; not yet exercised on a real clip |
 
 ## Quickstart (no hardware needed)
 
 ```bash
 cd pc
 pip install -r requirements.txt
-python -m pytest                       # 60 tests, ~0.2 s
+python -m pytest                       # 63 tests, ~0.5 s
 python -m adaptive_crossing check-config
 python -m adaptive_crossing run --transport dry_run --source webcam --dashboard
 ```
@@ -55,8 +56,12 @@ Then, with the board wired and flashed:
 
 ```bash
 python -m adaptive_crossing probe --port COM3              # watch the firmware talk
+python tools/hw_check.py --port COM3                       # live clamp proof: expect 7/7
 python -m adaptive_crossing run --transport serial --source esp32 --dashboard
 ```
+
+The board owns timing and clamping; `hw_check.py` replaces the simulator with the
+real device and tries every refusal rule against the firmware over UART.
 
 ## How the decision is made
 
@@ -112,6 +117,7 @@ pc/adaptive_crossing/
   labeler.py                frame labelling -> YOLO .txt
   cli.py                    run / replay / probe / check-config
 pc/tests/                   the test suite; no camera or board required
+pc/tools/hw_check.py        live check that the flashed firmware enforces its clamps
 docs/                       architecture, safety, metrics, wiring
 ```
 
@@ -143,9 +149,9 @@ Quoting these in a report is easier than re-deriving them:
 
 ## Hardware
 
-ESP32-CAM (AI-Thinker) with a CH9102 USB-TTL adapter, five lamps on the SD-card pins,
-everything on 115200 baud. Pin map, flashing procedure and the power checklist:
-[docs/wiring.md](docs/wiring.md).
+Verified hardware: an ESP32-CAM (ESP-32S module, ESP32-D0WD-V3, 4 MB flash) on a
+2×8 side header, wired to a CH9102 USB-TTL adapter. Pin map, flashing procedure and
+power checklist: [docs/wiring.md](docs/wiring.md).
 
 ## License
 

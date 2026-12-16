@@ -222,7 +222,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
     """Print whatever the firmware says. The first thing to run at M0."""
     cfg = load(args.config)
     port = args.port or cfg.link.serial_port
-    link = SerialLink(port, cfg.link.baud)
+    link = make_link("serial", port=port, baud=cfg.link.baud)
     print(f"listening on {port} for {args.seconds:.0f}s — press RST on the board now")
     try:
         link.open()
